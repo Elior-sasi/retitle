@@ -549,6 +549,24 @@ def build_layers(proj, only=None):
                 except Exception as e:
                     print("rerender", tid, e)
             only = None
+        try:                               # Blender arrived after these titles were drawn: draw the 3D ones again
+            from . import blender
+            if blender.on():
+                from . import design
+                for t in T["titles"]:
+                    if not t.get("translate", True) or t.get("blender_3d") == blender.VERSION or not blender.is_3d(t):
+                        continue
+                    if (t.get("design") or {}).get("extrude") and (t.get("layer") or {}).get("path"):
+                        try:
+                            design.rerender(proj, t["id"])
+                        except Exception as e:
+                            print("rerender 3d", t["id"], e)
+                            continue
+                    t["blender_3d"] = blender.VERSION
+                    only = None
+                vio.save_json(os.path.join(proj, "titles.json"), T)
+        except Exception as e:
+            print("blender redo", e)
         if fontmatch.check_looks(proj, T):
             vio.save_json(os.path.join(proj, "titles.json"), T)
             only = None                    # the changed titles need new layers too
