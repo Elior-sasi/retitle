@@ -433,6 +433,13 @@ def render_spec(spec, source=None, em=200):
         an = np.radians(float(bv.get("angle", 135)))          # where the light comes from (135 = top left)
         lx, ly = np.cos(an), -np.sin(an)
         sh_ = (gx * -lx + gy * -ly)
+        try:                                           # Blender: a real rounded edge, lit like the original
+            from . import blender
+            bl = blender.face_shade(M, sz, float(bv.get("angle", 135))) if blender.on() else None
+            if bl is not None:
+                sh_ = bl
+        except Exception as e:
+            print("blender bevel failed:", str(e)[:200])
         sh_ = sh_ / max(1e-6, np.percentile(np.abs(sh_[M > 0.5]), 95) if (M > 0.5).any() else 1)
         sh_ = np.clip(sh_, -1, 1) * float(bv.get("strength", 0.5))
         up = np.clip(sh_, 0, 1)[..., None]; dn = np.clip(-sh_, 0, 1)[..., None]

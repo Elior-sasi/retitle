@@ -267,6 +267,10 @@ def blender_test():
     rgb, al = blender.side(m, 0, 60, 8, (154, 216, 255), (11, 47, 106), light_angle=90, lit=0.0)
     assert al[125, 150] > 0.9 and al[60, 20] < 0.05, "side where the letters move back, nothing beside them"
     assert rgb[178, 150].sum() < rgb[123, 150].sum(), "far end darker than near end"
+    sh = blender.face_shade(m, 10, 135)
+    assert sh is not None and sh[48:60, 150].max() > 0.03 and sh[110:122, 150].min() < -0.03 \
+        and abs(sh[85, 150]) < 0.02 and np.abs(sh).max() < 1, \
+        "bevel: lit top edge, dark bottom edge, flat middle"
     print("blender: ok")
 
 

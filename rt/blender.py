@@ -121,6 +121,44 @@ bpy.ops.render.render(write_still=True)
 '''
 
 
+FACE_SCRIPT = r'''
+import bpy, json, sys
+job = json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf-8"))
+W, H = job["w"], job["h"]
+for o in list(bpy.data.objects):
+    bpy.data.objects.remove(o, do_unlink=True)
+sc = bpy.context.scene
+cu = bpy.data.curves.new("face", "CURVE"); cu.dimensions = "2D"; cu.fill_mode = "BOTH"
+cu.bevel_depth = job["bevel"]; cu.bevel_resolution = 4
+for loop in job["loops"]:
+    sp = cu.splines.new("POLY"); sp.points.add(len(loop) - 1)
+    for p, (x, y) in zip(sp.points, loop):
+        p.co = (x, H - y, 0.0, 1.0)
+    sp.use_cyclic_u = True
+ob = bpy.data.objects.new("face", cu); sc.collection.objects.link(ob)
+mat = bpy.data.materials.new("shade"); mat.use_nodes = True
+nt = mat.node_tree; nt.nodes.clear()
+out = nt.nodes.new("ShaderNodeOutputMaterial"); em = nt.nodes.new("ShaderNodeEmission")
+geo = nt.nodes.new("ShaderNodeNewGeometry")
+dot = nt.nodes.new("ShaderNodeVectorMath"); dot.operation = "DOT_PRODUCT"; dot.inputs[1].default_value = job["light"]
+nt.links.new(geo.outputs["Normal"], dot.inputs[0])
+m = nt.nodes.new("ShaderNodeMath"); m.operation = "MULTIPLY_ADD"
+m.inputs[1].default_value = 0.5; m.inputs[2].default_value = 0.5 - 0.5 * job["light"][2]
+nt.links.new(dot.outputs["Value"], m.inputs[0])
+nt.links.new(m.outputs[0], em.inputs["Strength"]); em.inputs["Color"].default_value = (1, 1, 1, 1)
+nt.links.new(em.outputs[0], out.inputs["Surface"])
+cu.materials.append(mat)
+cam = bpy.data.cameras.new("cam"); cam.type = "ORTHO"; cam.ortho_scale = float(max(W, H))
+co = bpy.data.objects.new("cam", cam); sc.collection.objects.link(co); co.location = (W / 2, H / 2, 1000); sc.camera = co
+sc.render.resolution_x = W; sc.render.resolution_y = H; sc.render.film_transparent = True
+sc.render.engine = "CYCLES"; sc.cycles.samples = 16; sc.cycles.use_denoising = False; sc.cycles.pixel_filter_type = "BOX"
+sc.view_settings.view_transform = "Raw" if "Raw" in [i.identifier for i in sc.view_settings.bl_rna.properties["view_transform"].enum_items] else "Standard"
+sc.render.image_settings.file_format = "PNG"; sc.render.image_settings.color_mode = "RGBA"
+sc.render.filepath = job["out"]
+bpy.ops.render.render(write_still=True)
+'''
+
+
 def home():
     return os.path.join(os.path.dirname(propaint.home()), "blender")
 
@@ -281,3 +319,51 @@ def is_3d(t):
         return True
     de = (t.get("design") or {}).get("extrude") or {}
     return bool(de) and np.hypot(float(de.get("dx", 0) or 0), float(de.get("dy", 0.06) or 0)) >= 0.05
+
+
+def face_shade(mask, bevel_px, light_angle=135.0):
+    """Light on bevelled letter faces built in Blender: the face (the letters shrunk by the bevel) with a
+    rounded edge bevel_px wide, lit from light_angle (135 = top left), seen from the front. Returns a float
+    map (h, w): 0 on the flat face, + where the rounded edge turns to the light, - where it turns away;
+    or None when Blender is not available."""
+    if not on() or bevel_px < 1:
+        return None
+    h, w = mask.shape[:2]
+    m8 = (mask > 0.5).astype(np.uint8)
+    b = int(round(bevel_px))
+    er = cv2.erode(m8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * b + 1, 2 * b + 1)))
+    cs, _ = cv2.findContours(er, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    loops = []
+    for c in cs:
+        if cv2.contourArea(c) < 2:
+            continue
+        a = cv2.approxPolyDP(c, 0.6, True).reshape(-1, 2).astype(np.float64) + 0.5
+        loops.append([[round(float(x), 2), round(float(y), 2)] for x, y in a])
+    if not loops:
+        return None
+    an = np.radians(light_angle)
+    L = np.array([np.cos(an), np.sin(an), 0.7]); L = (L / np.linalg.norm(L)).tolist()
+    job = {"w": int(w), "h": int(h), "loops": loops, "bevel": float(b), "light": L}
+    key = hashlib.sha1((json.dumps(job, sort_keys=True) + VERSION + FACE_SCRIPT).encode()).hexdigest()[:20]
+    out = os.path.join(_cache(), "f" + key + ".png")
+    if not os.path.exists(out):
+        fd, jp = tempfile.mkstemp(suffix=".json"); os.close(fd)
+        sp = os.path.join(_cache(), "face.py")
+        with open(sp, "w", encoding="utf-8") as f:
+            f.write(FACE_SCRIPT)
+        job["out"] = out
+        vio.save_json(jp, job)
+        try:
+            run(sp, [jp], timeout=300)
+        finally:
+            os.remove(jp)
+    im = cv2.imread(out, cv2.IMREAD_UNCHANGED)
+    if im is None or im.shape[:2] != (h, w) or im.ndim < 3 or im.shape[2] < 4:
+        return None
+    v = im[..., 0].astype(np.float32) / 255.0
+    al = im[..., 3].astype(np.float32) / 255.0
+    core = cv2.erode(er, np.ones((5, 5), np.uint8)) > 0
+    flat = float(np.median(v[core & (al > 0.99)])) if (core & (al > 0.99)).any() else 0.5   # the flat face
+    d = np.where(al > 0.5, (v - flat) / np.maximum(al, 0.5), 0.0)   # the anti-aliased rim stays out
+    d *= cv2.erode((al > 0.5).astype(np.uint8), np.ones((3, 3), np.uint8))       # and its last pixel
+    return d.astype(np.float32)
