@@ -444,9 +444,16 @@ table.cmp{width:100%;border-collapse:collapse}table.cmp th,table.cmp td{border-b
     <label for="s-rle">SRT</label><label class="chk"><input type="checkbox" id="s-rle"> תו RLE בתחילת כל שורה (לתצוגת עברית תקינה)</label>
     <label for="s-gh">טוקן GitHub לעדכונים<br><span class="unit">לריפו פרטי, קריאה בלבד</span></label>
     <div><input type="password" id="s-gh" dir="ltr" autocomplete="off" aria-describedby="ghset" style="width:100%"><div id="ghset" class="unit"></div></div>
-    <span class="lbl" id="pp-l">מחיקה חזקה וזיהוי גופנים<br><span class="unit">ProPainter, SAM 2, Lens ו-rea-video</span></span>
+    <span class="lbl" id="pp-l">מחיקה חזקה וזיהוי גופנים<br><span class="unit">ProPainter, SAM 2, Lens, CoTracker3 ו-rea-video</span></span>
     <div role="group" aria-labelledby="pp-l"><div id="pp-st" role="status" aria-live="polite"></div><div class="row2"><button class="mini" id="pp-i">התקן</button></div>
-      <label class="chk"><input type="checkbox" id="s-ppauto"> אוטומטית: להוריד ולהפעיל על כרטיסים קשים (רק עם כרטיס NVIDIA)</label></div>
+      <label class="chk"><input type="checkbox" id="s-ppauto"> אוטומטית: להוריד ולהפעיל על כרטיסים קשים (רק עם כרטיס NVIDIA)</label>
+      <label class="chk"><input type="checkbox" id="s-ct"> מעקב נקודות עם CoTracker3 בכותרות שזזות</label></div>
+    <span class="lbl" id="bl-l">תלת-ממד<br><span class="unit">Blender, לכותרות עם עומק</span></span>
+    <div role="group" aria-labelledby="bl-l"><div id="bl-st" role="status" aria-live="polite"></div><div class="row2"><button class="mini" id="bl-i">התקן</button></div>
+      <label class="chk"><input type="checkbox" id="s-bl"> לבנות את הצד התלת-ממדי ב-Blender (יורד לבד בפעם הראשונה שיש כותרת כזו)</label></div>
+    <span class="lbl" id="de-l">מחיקה הכי חזקה<br><span class="unit">DiffuEraser, לכרטיסים קשים בלבד</span></span>
+    <div role="group" aria-labelledby="de-l"><div id="de-st" role="status" aria-live="polite"></div><div class="row2"><button class="mini" id="de-i">התקן</button></div>
+      <label class="chk"><input type="checkbox" id="s-de"> להשתמש בו במקום ProPainter כשהוא מותקן</label></div>
     <span class="lbl" id="gb-l">גיבוי ל-Google<br><span class="unit">סדרות, מילון שמות, גופנים שייבאת והעדפות</span></span>
     <div role="group" aria-labelledby="gb-l"><div id="gb-st" role="status"></div><div class="row2" id="gb-b"></div></div>
     <span class="lbl" id="sync-l">סנכרון בין מחשבים<br><span class="unit">חינם, דרך OneDrive או Google Drive</span></span>
@@ -1067,23 +1074,34 @@ function renderSync(s){const st=$('#sync-st'),bx=$('#sync-b');bx.replaceChildren
   bx.append(el('button',{class:'mini',text:'בחר תיקייה מסונכרנת...',onclick:()=>go('pick')}));
   if(s.sync_dir)bx.append(el('button',{class:'mini',text:'בטל סנכרון',onclick:()=>go('')}))}
 async function ppStatus(){const p=await api('/api/propainter');const st=$('#pp-st'),b=$('#pp-i');if(!st)return p;
-  if(p.ready&&p.sam&&p.lens&&p.rea){st.textContent='הכול מותקן: ProPainter, SAM 2, Lens ו-rea-video'+(p.gpu?' - ירוצו על כרטיס המסך.':' - אין כרטיס NVIDIA, ירוצו על המעבד (איטי).');b.hidden=true}
-  else if(p.ready&&p.state!=='installing'){st.textContent='ProPainter מותקן. חסרים: '+[!p.sam&&'SAM 2',!p.lens&&'Lens',!p.rea&&'rea-video'].filter(Boolean).join(' ו-')+'.';b.textContent='התקן את החסרים';b.hidden=false}
+  if(p.ready&&p.sam&&p.lens&&p.ct&&p.rea){st.textContent='הכול מותקן: ProPainter, SAM 2, Lens, CoTracker3 ו-rea-video'+(p.gpu?' - ירוצו על כרטיס המסך.':' - אין כרטיס NVIDIA, ירוצו על המעבד (איטי).');b.hidden=true}
+  else if(p.ready&&p.state!=='installing'){st.textContent='ProPainter מותקן. חסרים: '+[!p.sam&&'SAM 2',!p.lens&&'Lens',!p.ct&&'CoTracker3',!p.rea&&'rea-video'].filter(Boolean).join(' ו-')+'.';b.textContent='התקן את החסרים';b.hidden=false}
   else if(p.state==='installing'){st.textContent='מתקין: '+(p.what||'')+(p.progress!=null?' '+Math.round(p.progress*100)+'%':'');b.hidden=true;setTimeout(ppStatus,1500)}
   else{st.textContent=(p.state==='error'?'ההתקנה נכשלה: '+p.error+'. ':'')+(p.gpu?'לא מותקן. בערך 3GB, ירוץ על כרטיס המסך.':'לא מותקן. בערך 1GB. בלי כרטיס NVIDIA הוא איטי מאוד.');b.hidden=false}
   return p}
+async function blStatus(){const p=await api('/api/blender');const st=$('#bl-st'),b=$('#bl-i');if(!st)return;
+  if(p.ready){st.textContent='Blender מותקן.';b.hidden=true}
+  else if(p.state==='installing'){st.textContent='מתקין: '+(p.what||'')+(p.progress!=null?' '+Math.round(p.progress*100)+'%':'');b.hidden=true;setTimeout(blStatus,2000)}
+  else{st.textContent=(p.state==='error'?'ההתקנה נכשלה: '+p.error+'. ':'')+'לא מותקן. בערך 400MB.';b.hidden=false}}
+$('#bl-i').onclick=async()=>{await api('/api/blender/install',{});say('מתקין את Blender ברקע');setTimeout(blStatus,800)};
+async function deStatus(){const p=await api('/api/diffueraser');const st=$('#de-st'),b=$('#de-i');if(!st)return;
+  if(p.ready){st.textContent='DiffuEraser מותקן'+(p.vram&&p.vram<12?' - בכרטיס של '+Math.round(p.vram)+'GB הוא מוחק בגודל קטן יותר ולאט יותר, וכשאין מספיק זיכרון עובר ל-ProPainter.':'.');b.hidden=true}
+  else if(p.state==='installing'){st.textContent='מתקין: '+(p.what||'')+(p.progress!=null?' '+Math.round(p.progress*100)+'%':'');b.hidden=true;setTimeout(deStatus,2000)}
+  else if(!p.gpu){st.textContent='צריך כרטיס מסך של NVIDIA.';b.hidden=true}
+  else{st.textContent=(p.state==='error'?'ההתקנה נכשלה: '+p.error+'. ':'')+'לא מותקן. בערך 7GB.'+(p.base?'':' קודם מתקינים את ProPainter.');b.hidden=!p.base}}
+$('#de-i').onclick=async()=>{const r=await api('/api/diffueraser/install',{});if(r&&r.error){say(r.error,true);return}say('מתקין את DiffuEraser ברקע');setTimeout(deStatus,800)};
 async function dlStatus(){const p=await api('/api/dicta');const st=$('#dl-st'),b=$('#dl-i');if(!st)return;
   if(p.ready){st.textContent='DictaLM מותקן.';b.hidden=true}
   else if(p.state==='installing'){st.textContent='מוריד: '+(p.what||'')+(p.progress!=null?' '+Math.round(p.progress*100)+'%':'');b.hidden=true;setTimeout(dlStatus,2000)}
   else{st.textContent=(p.state==='error'?'ההורדה נכשלה: '+p.error+'. ':'')+'לא מותקן.';b.hidden=false}}
 $('#dl-i').onclick=async()=>{await api('/api/settings',{dicta_quant:$('#s-dq').value});await api('/api/dicta/install',{});say('מוריד את DictaLM ברקע');setTimeout(dlStatus,800)};
-async function loadSettings(){ppStatus();dlStatus();const s=await api('/api/settings');renderSync(s);renderGoogle();$('#s-max').value=s.open_maximized===false?'0':'1';$('#s-lang').value=s.src_lang||'eng';$('#s-wlang').value=s.whisper_lang||'';$('#s-wmodel').value=s.whisper_model||'large-v3';
-  $('#s-gloss').value=s.glossary||'';$('#s-content').value=s.content||'trailer';$('#s-rle').checked=s.srt_rle!==false;$('#s-sep').checked=s.sep_vocals!==false;$('#ghset').textContent=s.gh_token_set?'טוקן שמור.':'אין טוקן.';$('#s-model').value=s.model||'';$('#keyset').textContent=s.api_key_set?'מפתח שמור.':'אין מפתח.';$('#s-via').value=s.claude_via||'auto';$('#s-ppauto').checked=s.auto_propainter!==false;$('#s-notify').checked=s.notify!==false;$('#s-eng').value=s.translate_engine||'claude';$('#tmdbset').textContent=s.tmdb_key_set?'מפתח שמור.':'אין מפתח.';$('#s-dq').value=s.dicta_quant||'Q4_K_M';$('#s-via-h').textContent=s.claude_code_found?'Claude Code נמצא במחשב.':'Claude Code לא נמצא במחשב.';
+async function loadSettings(){ppStatus();dlStatus();deStatus();blStatus();const s=await api('/api/settings');renderSync(s);renderGoogle();$('#s-max').value=s.open_maximized===false?'0':'1';$('#s-lang').value=s.src_lang||'eng';$('#s-wlang').value=s.whisper_lang||'';$('#s-wmodel').value=s.whisper_model||'large-v3';
+  $('#s-gloss').value=s.glossary||'';$('#s-content').value=s.content||'trailer';$('#s-rle').checked=s.srt_rle!==false;$('#s-sep').checked=s.sep_vocals!==false;$('#ghset').textContent=s.gh_token_set?'טוקן שמור.':'אין טוקן.';$('#s-model').value=s.model||'';$('#keyset').textContent=s.api_key_set?'מפתח שמור.':'אין מפתח.';$('#s-via').value=s.claude_via||'auto';$('#s-ppauto').checked=s.auto_propainter!==false;$('#s-ct').checked=s.cotracker!==false;$('#s-de').checked=s.diffueraser!==false;$('#s-bl').checked=s.blender!==false;$('#s-notify').checked=s.notify!==false;$('#s-eng').value=s.translate_engine||'claude';$('#tmdbset').textContent=s.tmdb_key_set?'מפתח שמור.':'אין מפתח.';$('#s-dq').value=s.dicta_quant||'Q4_K_M';$('#s-via-h').textContent=s.claude_code_found?'Claude Code נמצא במחשב.':'Claude Code לא נמצא במחשב.';
   const fs=s.ui_fs||14;$('#s-fs').value=String(fs);document.documentElement.style.setProperty('--fs',fs+'px');document.documentElement.style.setProperty('--row',Math.round(fs*2.3)+'px')}
 $('#nt-test').onclick=async()=>{await api('/api/notify_test',{});say('נשלחה התראת ניסיון. אם לא הופיעה, בדוק בהגדרות Windows > מערכת > התראות')};
 $('#pp-i').onclick=async()=>{await api('/api/propainter/install',{});say('מתקין ברקע');setTimeout(ppStatus,800)};
 $('#s-save').onclick=async()=>{await api('/api/settings',{src_lang:$('#s-lang').value,whisper_lang:$('#s-wlang').value.trim(),whisper_model:$('#s-wmodel').value,glossary:$('#s-gloss').value,
-  content:$('#s-content').value,model:$('#s-model').value.trim(),api_key:$('#s-key').value.trim(),claude_via:$('#s-via').value,auto_propainter:$('#s-ppauto').checked,notify:$('#s-notify').checked,translate_engine:$('#s-eng').value,tmdb_key:$('#s-tmdb').value.trim(),dicta_quant:$('#s-dq').value,gh_token:$('#s-gh').value.trim(),srt_rle:$('#s-rle').checked,sep_vocals:$('#s-sep').checked,open_maximized:$('#s-max').value==='1',ui_fs:+$('#s-fs').value});$('#s-key').value='';$('#s-gh').value='';$('#s-tmdb').value='';await loadSettings();$('#d-settings').close();renderTimeline();say('ההעדפות נשמרו')};
+  content:$('#s-content').value,model:$('#s-model').value.trim(),api_key:$('#s-key').value.trim(),claude_via:$('#s-via').value,auto_propainter:$('#s-ppauto').checked,cotracker:$('#s-ct').checked,diffueraser:$('#s-de').checked,blender:$('#s-bl').checked,notify:$('#s-notify').checked,translate_engine:$('#s-eng').value,tmdb_key:$('#s-tmdb').value.trim(),dicta_quant:$('#s-dq').value,gh_token:$('#s-gh').value.trim(),srt_rle:$('#s-rle').checked,sep_vocals:$('#s-sep').checked,open_maximized:$('#s-max').value==='1',ui_fs:+$('#s-fs').value});$('#s-key').value='';$('#s-gh').value='';$('#s-tmdb').value='';await loadSettings();$('#d-settings').close();renderTimeline();say('ההעדפות נשמרו')};
 function openYT(){closeMenu(true);const u=(S.data&&S.data.project&&S.data.project.youtube)||'';$('#yt-u').value=u;openDlg('#d-yt');$('#yt-u').focus()}
 $('#yt-go').onclick=()=>{const url=$('#yt-u').value.trim();if(!url){say('הדבק קישור');$('#yt-u').focus();return}$('#d-yt').close();run('youtube',{url,auto:$('#yt-a').checked,offset:+$('#yt-o').value||0,translate:$('#yt-t').checked})};
 // ---------------- CueLint: subtitle QC against broadcaster specs and the user's own client profiles

@@ -106,6 +106,14 @@ def settings():
     if r:
         sh = vio.load_json(os.path.join(r, "settings.json"), {})
         s.update({k: v for k, v in sh.items() if k in SHARED})
+    if s.get("blender") is False:                # design / render read this
+        os.environ["RT_NO_BLENDER"] = "1"
+    else:
+        os.environ.pop("RT_NO_BLENDER", None)
+    if s.get("cotracker") is False:              # render.track reads this (it also runs from rt.cmd)
+        os.environ["RT_NO_COTRACKER"] = "1"
+    else:
+        os.environ.pop("RT_NO_COTRACKER", None)
     return claude_route(s)
 
 
@@ -326,7 +334,7 @@ def build_steps(proxy=True):
         d = st.get("dirty", dirty)
         if d:
             log(f"{len(d)} כרטיסים")
-            from . import propaint, aimodels
+            from . import propaint, aimodels, diffueraser
             from .extract import groups
             auto = settings().get("auto_propainter", True) and propaint.gpu() and aimodels.sam_ready()
 
@@ -363,9 +371,9 @@ def build_steps(proxy=True):
                 for g in hard:
                     try:
                         STATE.update(stage=f"מחיקה חזקה לכרטיס קשה ({g})")
-                        propaint.card(proj, g, log=log)
+                        diffueraser.strong(proj, g, log=log, use=settings().get("diffueraser", True))
                     except Exception as e:
-                        log(f"ProPainter על {g} לא הצליח ({e}) - נשארת המחיקה הרגילה")
+                        log(f"המחיקה החזקה על {g} לא הצליחה ({e}) - נשארת המחיקה הרגילה")
 
     def do_track():
         d = st.get("dirty", dirty)
@@ -374,11 +382,28 @@ def build_steps(proxy=True):
     steps = [("התזמון השתנה - שומר פריימים מחדש", 0.15, do_extract) if ext else None,
              ("מוחק את המקור ומשחזר רקע", 0.5, do_clean) if (ext or dirty) else None,
              ("מודד את אנימציית המקור", 0.08, do_track) if (ext or dirty) else None,
-             ("מרנדר עברית", 0.05, lambda: render.build_layers(proj))]
+             ("מרנדר עברית", 0.05, lambda: (ensure_blender(proj), render.build_layers(proj)))]
     if proxy:
         steps.append(("מכין תצוגת ניגון", 0.22, lambda: compose.run(proj, out_name="../proxy.mp4", crf=30,
                                                                    preset="ultrafast", scale=960, progress=prog)))
     return steps
+
+
+def ensure_blender(proj):
+    """A video with a title whose original has a real 3D side (look check / design): Blender builds that side.
+    Downloaded once (~400 MB) the first time such a title shows up, unless the setting "blender" is off."""
+    from . import blender
+    if blender.ready() or settings().get("blender") is False:
+        return
+    T = vio.load_json(os.path.join(proj, "titles.json"), [])
+    if not any(t.get("translate", True) and blender.is_3d(t) for t in T):
+        return
+    STATE.update(stage="מוריד את Blender לכותרות תלת-ממד (פעם אחת)")
+    log("נמצאה כותרת תלת-ממדית - מוריד את Blender (פעם אחת, בערך 400MB)")
+    try:
+        blender.install()
+    except Exception as e:
+        log(f"Blender לא הותקן ({str(e)[:160]}) - הצד התלת-ממדי יצויר במנוע הרגיל")
 
 
 def ensure_translated():
@@ -452,13 +477,13 @@ def job_export():
                 vio.save_json(P("titles.json"), T)
             STATE.update(stage="מתקן את הכרטיסים ש-Claude סימן")
             clean.run(proj, bad)
-            from . import propaint
+            from . import propaint, diffueraser
             if propaint.ready():
                 for g in bad:
                     try:
-                        propaint.card(proj, g, log=log)
+                        diffueraser.strong(proj, g, log=log, use=settings().get("diffueraser", True))
                     except Exception as e:
-                        log(f"ProPainter על {g} לא הצליח ({e})")
+                        log(f"המחיקה החזקה על {g} לא הצליחה ({e})")
             render.track(proj, only=set(bad))
             render.build_layers(proj)
             res["out"] = compose.run(proj)
@@ -858,14 +883,15 @@ def play_path():
 
 def job_propaint():
     """Strong erase of one card with ProPainter (installed on demand from the settings)."""
-    from . import propaint, render
+    from . import propaint, render, diffueraser
     gid = (STATE.get("args") or {}).get("gid")
     if not gid:
         raise RuntimeError("לא נבחר כרטיס")
-    STATE.update(stage="מחיקה חזקה עם ProPainter")
+    use = settings().get("diffueraser", True) and diffueraser.ready()
+    STATE.update(stage="מחיקה חזקה עם " + ("DiffuEraser" if use else "ProPainter"))
     RANGE[:] = [0.0, 0.85]
     with LOCK:
-        n = propaint.card(STATE["proj"], gid, log=log, progress=prog)
+        n = diffueraser.strong(STATE["proj"], gid, log=log, progress=prog, use=use)
     RANGE[:] = [0.85, 1.0]
     render.track(STATE["proj"], only={gid})
     render.build_layers(STATE["proj"])
@@ -1457,11 +1483,12 @@ Sheets: {", ".join("check/" + f for f in sheets)}{metric_notes()}""", f"סבב {
                     break
                 try:
                     STATE.update(stage=f"מחיקה חזקה ({g})")
+                    from . import diffueraser
                     with LOCK:
-                        propaint.card(proj, g, log=log)
+                        diffueraser.strong(proj, g, log=log, use=settings().get("diffueraser", True))
                     rt.add(g)
                 except Exception as e:
-                    log(f"ProPainter על {g} לא הצליח ({e})")
+                    log(f"המחיקה החזקה על {g} לא הצליחה ({e})")
             if rt:
                 render.track(proj, only=rt)
             for x in acts:
@@ -2072,6 +2099,12 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/propainter":
             from . import propaint
             return self._send(200, propaint.status())
+        if u.path == "/api/blender":
+            from . import blender
+            return self._send(200, blender.status())
+        if u.path == "/api/diffueraser":
+            from . import diffueraser
+            return self._send(200, diffueraser.status())
         if u.path == "/api/settings":
             s = settings(); s["api_key_set"] = s.get("api_key_saved", False); s["api_key"] = ""
             s["gh_token_set"] = bool(s.get("gh_token")); s["gh_token"] = ""
@@ -2343,6 +2376,16 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/propainter/install":
             from . import propaint
             propaint.install_async()
+            return self._send(200, {"ok": True})
+        if u.path == "/api/blender/install":
+            from . import blender
+            blender.install_async()
+            return self._send(200, {"ok": True})
+        if u.path == "/api/diffueraser/install":
+            from . import diffueraser, propaint
+            if not propaint.ready():
+                return self._send(400, {"error": "קודם מתקינים את ProPainter"})
+            diffueraser.install_async()
             return self._send(200, {"ok": True})
         if u.path == "/api/update/check":
             from . import update

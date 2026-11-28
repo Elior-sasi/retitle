@@ -482,6 +482,23 @@ def render_spec(spec, source=None, em=200):
             E = np.maximum(E, Mk)
             if k == 1:
                 M1 = Mk                                 # where the side starts: the edge light goes only there
+        # Blender: the same side as real geometry with the original's light (when it is installed)
+        BL = None
+        try:
+            from . import blender
+            if blender.on():
+                c0 = np.array(_hex(ex.get("color"), (40, 40, 40)), np.float32)
+                cols0 = ex.get("colors") or []
+                bang = float((spec.get("bevel") or {}).get("angle", 135) or 135)
+                BL = blender.side(grown, dx, dy, steps, _hex(cols0[0], tuple(c0)) if cols0 else tuple(c0),
+                                  _hex(cols0[-1], tuple(c0)) if cols0 else tuple(c0), float(ex.get("shade", 0.3) or 0),
+                                  ds, (vx, vy) if ds != 1.0 and len(xs0) else None, bang,
+                                  opacity=float(ex.get("opacity", 1.0) or 1.0))
+        except Exception as e:
+            print("blender side failed:", str(e)[:200])
+            BL = None
+        if BL is not None:
+            E = np.maximum(E, BL[1])
     sh = spec.get("shadow")
     if sh:
         base = np.maximum(grown, E)
@@ -506,6 +523,9 @@ def render_spec(spec, source=None, em=200):
         # near -> far colour along the depth, darker towards the far end
         col = (near[None, None, :] * (1 - tm[..., None]) + farc[None, None, :] * tm[..., None]) * (1 - shade * tm[..., None])
         out_a = np.clip(E - grown, 0, 1) * float(ex.get("opacity", 1.0) or 1.0)
+        if BL is not None:                           # Blender's side: its own colour and coverage
+            col = BL[0]
+            out_a = np.clip(BL[1] - grown, 0, 1)
         out[..., :3] = out[..., :3] * (1 - out_a[..., None]) + col * out_a[..., None]
         out[..., 3] = out[..., 3] * (1 - out_a) + out_a
         if ex.get("edge_light"):                     # the light line where the face meets the side

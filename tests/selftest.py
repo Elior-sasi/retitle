@@ -209,7 +209,65 @@ def motion_test(d):
     cx = (t["ref_box"][0] + t["ref_box"][2]) / 2
     print(f"motion: visible Hebrew at frame 20 from x={xs.min()} to {xs.max()}, centre {cx:.0f} ({time.time() - t0:.0f}s)")
     assert xs.size and xs.min() > cx - 10, "the Hebrew reveal should start on the right"
+    cotrack_test(p, t, a)
     print("motion: ok")
+
+
+def cotrack_test(p, t, a):
+    """CoTracker3's tracks (here made from the measured motion, with a third of the points hidden) give the
+    same homography, and refine runs with them."""
+    import numpy as np
+    from rt import aimodels, motion
+    from rt.extract import groups
+    reg = t["region"]; bx = t["ref_box"]
+    rng = np.random.default_rng(1)
+    pts = np.stack([rng.uniform(bx[0], bx[2], 60), rng.uniform(bx[1], bx[3], 60)], 1) - [reg[0], reg[1]]
+    fr = np.arange(t["in"], t["out"] + 1)
+    T0 = np.array([[1, 0, reg[0]], [0, 1, reg[1]], [0, 0, 1]], float)
+    tr, vis = [], []
+    for f in fr:
+        Hm = motion.homography(a, int(f))
+        Hr = np.linalg.inv(T0) @ (Hm if Hm is not None else np.eye(3)) @ T0
+        q = np.c_[pts, np.ones(len(pts))] @ Hr.T
+        tr.append(q[:, :2] / q[:, 2:]); vis.append(rng.uniform(size=len(pts)) > 0.33)
+    ct = {"frames": fr, "tracks": np.array(tr), "vis": np.array(vis)}
+    f = min(90, t["out"])
+    Hc = aimodels.cotrack_h(ct, f, t["ref"])
+    want = np.linalg.inv(T0) @ motion.homography(a, f) @ T0
+    c = np.array([(bx[0] + bx[2]) / 2 - reg[0], (bx[1] + bx[3]) / 2 - reg[1], 1])
+    err = np.abs((Hc @ c)[:2] / (Hc @ c)[2] - (want @ c)[:2] / (want @ c)[2]).max()
+    print(f"cotrack: centre error {err:.2f} px")
+    assert err < 1.0, err
+    os.makedirs(os.path.join(p, "cotrack"), exist_ok=True)
+    np.savez(os.path.join(p, "cotrack", t["id"] + ".npz"), frames=fr, q=t["ref"], pts=pts, tracks=ct["tracks"], vis=ct["vis"])
+    T = vio.load_json(os.path.join(p, "titles.json"))
+    lines = groups(T)[t["group"]]
+    tt = [x for x in lines if x["id"] == t["id"]][0]
+    motion.refine(p, tt, t["group"], lines)
+    rot = lambda A, f: np.degrees(np.arctan2(-A["H"][str(f)][3], A["H"][str(f)][0]))
+    print(f"cotrack: rot@90 {rot(tt['anim'], 90):.1f} vs {rot(a, 90):.1f}")
+    assert abs(rot(tt["anim"], 90) - rot(a, 90)) < 1.5
+    from rt import diffueraser
+    assert not diffueraser.ready() or diffueraser.status()["ready"]
+    print("cotrack: ok")
+    blender_test()
+
+
+def blender_test():
+    """3D detection; Blender's side when Blender is reachable (RT_BPY_PYTHON = a Python with the bpy module)."""
+    import numpy as np
+    from rt import blender
+    assert blender.is_3d({"style": {"extrude": {"dx": 1, "dy": 2, "steps": 6}, "letter_h": 60}})
+    assert not blender.is_3d({"style": {"extrude": {"dx": 0, "dy": 1, "steps": 2}, "letter_h": 60}})
+    assert blender.is_3d({"design": {"extrude": {"dx": 0.03, "dy": 0.16}}})
+    if not os.environ.get("RT_BPY_PYTHON"):
+        print("blender: detection ok (no Blender here)")
+        return
+    m = np.zeros((200, 300), np.float32); m[50:120, 60:240] = 1
+    rgb, al = blender.side(m, 0, 60, 8, (154, 216, 255), (11, 47, 106), light_angle=90, lit=0.0)
+    assert al[125, 150] > 0.9 and al[60, 20] < 0.05, "side where the letters move back, nothing beside them"
+    assert rgb[178, 150].sum() < rgb[123, 150].sum(), "far end darker than near end"
+    print("blender: ok")
 
 
 def fontmatch_test():

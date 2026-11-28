@@ -30,7 +30,11 @@ RT --py <script.py> [args] runs a Python script you wrote (Write it under the pr
 engine, with numpy, cv2 and the engine's modules (from rt import vio, clean, render, design, motion, masks ...)
 importable; from rt import aimodels gives SAM 2 (aimodels.sam_card(proj, gid) writes sam/<gid>/<frame>.png, used by
 the next clean) and Lens (aimodels.lens([image]) names a Latin font, aimodels.embed([images]) compares lettering;
-titles carry "lens" = the source's Latin font). When the engine has no tool for a case (a background it smears, a light it does not match, a shape it
+titles carry "lens" = the source's Latin font), CoTracker3 (aimodels.cotrack_card(proj, gid, lines) follows points on the
+letters -> cotrack/<id>.npz, used by the next track; it runs by itself on moving cards) and from rt import diffueraser:
+diffueraser.strong(proj, gid) refills a hard card's hole with DiffuEraser (ProPainter when it is not installed or fails), and
+from rt import blender: a design "extrude" (and a style extrude deeper than 5% of the letters) is built as real 3D geometry
+in Blender automatically when it is installed; blender.run(script, args) runs your own bpy script without a window. When the engine has no tool for a case (a background it smears, a light it does not match, a shape it
 cannot copy), write the code for it, the way a developer in the chat would: e.g. fix the cleaned plates of one card,
 paint a mask by hand, measure the source's motion yourself, draw an element. Look at what you made before moving on
 (preview <proj> <gid> writes crops you can Read; masks writes mask sheets). Never delete the source video or the

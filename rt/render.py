@@ -165,14 +165,33 @@ def _src_ink_area(proj, t, rb):
     return v if v > 400 else 0.0
 
 
+def _cotrack(proj, gid, lines):
+    """CoTracker3 on a moving card, on the graphics card only (on the processor it is too slow to be worth it);
+    motion.refine then uses its point tracks. Off with the setting "cotracker" (sets RT_NO_COTRACKER)."""
+    if os.environ.get("RT_NO_COTRACKER"):
+        return
+    try:
+        from . import aimodels, propaint
+        if not (aimodels.ct_ready() and propaint.gpu()):
+            return
+        aimodels.cotrack_card(proj, gid, lines)
+    except Exception as e:
+        print("CoTracker3 failed", gid, str(e)[:200])
+
+
 def track(proj, only=None):
     """Per frame [dx, dy, scale, alpha] of the source text relative to its reference frame.
     Text map = |source - cleaned| clipped (shape, independent of background brightness);
     scale+position by multi-scale template match, alpha by p90 contrast ratio."""
     T = vio.load_json(os.path.join(proj, "titles.json"))
+    ct_done = set()
     for gid, lines in groups(T).items():
         if only is not None and gid not in only:
             continue
+        for t in lines:
+            p_ct = os.path.join(proj, "cotrack", t["id"] + ".npz")
+            if os.path.exists(p_ct):
+                os.remove(p_ct)                       # tracks of an older erase / reference frame
         for t in lines:
             if not t.get("translate", True) or "mask" not in t:
                 continue
@@ -265,6 +284,9 @@ def track(proj, only=None):
                       and vals[:, 3].min() > 0.9)
             t["anim"] = {"mode": "static", "frames": {str(k): v for k, v in fr.items()}} if static else \
                 {"mode": "match", "frames": {str(k): v for k, v in fr.items()}}
+            if not static and gid not in ct_done:
+                ct_done.add(gid)
+                _cotrack(proj, gid, lines)
             # rotation / perspective, reveal matte, light, layered logos
             from . import motion
             try:
@@ -454,7 +476,25 @@ def text_layer(he, st, ss=2):
         a = a.point(lambda v: int(v * sh.get("opacity", 0.7)))
         so.putalpha(a)
         base = Image.alpha_composite(base, so)
-    if ex:
+    BL = None
+    if ex and int(ex.get("steps", 0)) * max(abs(ex.get("dx", 0)), abs(ex.get("dy", 0))) >= 0.05 * size:
+        # a real 3D side (deeper than 5% of the letters): Blender builds and lights it, when installed
+        try:
+            from . import blender
+            if blender.on():
+                c = _bgr2rgb(ex.get("color", [0, 0, 0]))
+                far = tuple(int(v * 0.55) for v in c)
+                n = int(ex.get("steps", 0))
+                BL = blender.side(np.array(galpha, np.float32) / 255.0, ex.get("dx", 0) * n * ss, ex.get("dy", 0) * n * ss,
+                                  min(24, max(4, n)), c, far, shade=0.0, light_angle=float(ex.get("light", 135)))
+        except Exception as e:
+            print("blender side failed:", str(e)[:200])
+            BL = None
+    if BL is not None:
+        rgb, al = BL
+        e = Image.fromarray(np.dstack([rgb, al * 255]).clip(0, 255).astype(np.uint8), "RGBA")
+        base = Image.alpha_composite(base, e)
+    elif ex:
         col = _bgr2rgb(ex.get("color", [0, 0, 0]))
         for k in range(int(ex.get("steps", 0)), 0, -1):
             e = Image.new("RGBA", (W, Hh), col + (0,))

@@ -19,6 +19,9 @@ SAM_CKPT = "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hier
 LENS_COMMIT = "dcbc882de3c91d936a00ee94bff88e8fa754c148"
 LENS_ZIP = f"https://github.com/mixfont/lens/archive/{LENS_COMMIT}.zip"
 PKGS = ["hydra-core>=1.3.2", "iopath>=0.1.10", "tqdm"]
+CT_COMMIT = "82e02e8029753ad4ef13cf06be7f4fc5facdda4d"
+CT_ZIP = f"https://github.com/facebookresearch/co-tracker/archive/{CT_COMMIT}.zip"
+CT_CKPT = "https://huggingface.co/facebook/cotracker3/resolve/main/scaled_offline.pth"
 
 WORKER = r'''
 import sys, os, json
@@ -49,6 +52,20 @@ if job["cmd"] == "sam":
     for fi, m in masks.items():
         cv2.imwrite(os.path.join(job["out"], f"{fi:05d}.png"), m.astype(np.uint8) * 255)
     out = {"frames": len(masks), "device": dev}
+elif job["cmd"] == "cotrack":
+    sys.path.insert(0, job["code"])
+    import cv2
+    from cotracker.predictor import CoTrackerPredictor
+    model = CoTrackerPredictor(checkpoint=job["ckpt"], offline=True, window_len=60).to(dev)
+    fs = sorted(os.listdir(job["frames"]))
+    ims = [cv2.imread(os.path.join(job["frames"], f))[:, :, ::-1].copy() for f in fs]
+    v = torch.from_numpy(np.stack(ims)).permute(0, 3, 1, 2)[None].float().to(dev)
+    q = torch.tensor(job["queries"], dtype=torch.float32, device=dev)[None]
+    print("PROG 0.2", flush=True)
+    with torch.inference_mode():
+        tr, vis = model(v, queries=q, backward_tracking=True)
+    np.savez(job["out"], tracks=tr[0].float().cpu().numpy(), vis=vis[0].float().cpu().numpy())
+    out = {"frames": len(fs), "points": int(q.shape[1]), "device": dev}
 else:
     sys.path.insert(0, job["code"])
     from pathlib import Path
@@ -82,6 +99,38 @@ def lens_dir():
     return os.path.join(propaint.home(), "lens-" + LENS_COMMIT)
 
 
+def ct_dir():
+    return os.path.join(propaint.home(), "co-tracker-" + CT_COMMIT)
+
+
+def _ct_ckpt():
+    return os.path.join(propaint.home(), "cotracker3_offline.pth")
+
+
+def ct_ready():
+    return propaint.ready() and os.path.exists(os.path.join(ct_dir(), "cotracker", "predictor.py")) and \
+        os.path.exists(_ct_ckpt()) and os.path.exists(os.path.join(propaint.home(), "ok_ct"))
+
+
+def install_ct(part=(0.0, 1.0)):
+    """CoTracker3 (Meta, CC-BY-NC: non-commercial) into ProPainter's Python: code (pinned) and weights."""
+    h = propaint.home(); S = propaint.STATE
+
+    def p(a):
+        return part[0] + (part[1] - part[0]) * a
+    if not os.path.isdir(ct_dir()):
+        S["what"] = "מוריד את CoTracker3 (מעקב נקודות)"
+        z = os.path.join(h, "ct.zip")
+        propaint._get(CT_ZIP, z, (p(0), p(0.1)))
+        with zipfile.ZipFile(z) as zf:
+            zf.extractall(h)
+        os.remove(z)
+    if not os.path.exists(_ct_ckpt()):
+        S["what"] = "מוריד את המודל של CoTracker3"
+        propaint._get(CT_CKPT, _ct_ckpt(), (p(0.1), p(1.0)))
+    open(os.path.join(h, "ok_ct"), "w").close()
+
+
 def _ckpt():
     return os.path.join(propaint.home(), "sam2.1_hiera_small.pt")
 
@@ -97,7 +146,7 @@ def lens_ready():
 
 
 def ready():
-    return sam_ready() and lens_ready()
+    return sam_ready() and lens_ready() and ct_ready()
 
 
 def install(part=(0.0, 1.0)):
@@ -123,6 +172,8 @@ def install(part=(0.0, 1.0)):
     with open(os.path.join(h, "ai_worker.py"), "w", encoding="utf-8") as f:
         f.write(WORKER)
     open(os.path.join(h, "ok_ai"), "w").close()
+    if not ct_ready():
+        install_ct((p(0.8), p(1.0)))
 
 
 def _work(job, progress=None, log=print, timeout=7200):
@@ -232,3 +283,121 @@ def embed(images, progress=None):
         return np.load(out)
     finally:
         os.remove(out)
+
+
+# ------------------------------------------------------------------ CoTracker3
+CT_SIDE = 640                                   # frames go to CoTracker at most this wide/high (it works at 384x512)
+
+
+def cotrack_card(proj, gid, lines, log=print, progress=None):
+    """Follow points on the letters of each line of card gid through all its cached frames with CoTracker3.
+    Points: corners on the letters in the line's reference frame (SAM 2's mask, else |source - cleaned|).
+    -> proj/cotrack/<line id>.npz: frames (cache frame numbers), q (the query frame), pts (N, 2) at q,
+       tracks (T, N, 2) and vis (T, N), all in cache-crop (region) coordinates."""
+    if not ct_ready():
+        return 0
+    lines = [t for t in lines if t.get("translate", True) and "cache" in t and "ref_box" in t]
+    if not lines:
+        return 0
+    lo, hi = lines[0]["cache"]
+    reg = lines[0]["region"]
+    work = os.path.join(proj, "ct_work", gid)
+    shutil.rmtree(work, ignore_errors=True)
+    fr = os.path.join(work, "frames"); os.makedirs(fr)
+    k = 1.0; n = 0
+    for f in range(lo, hi + 1):
+        im = cv2.imread(os.path.join(proj, "cache", gid, f"{f:06d}.png"))
+        if im is None:
+            break
+        k = min(1.0, CT_SIDE / float(max(im.shape[:2])))
+        if k < 1:
+            im = cv2.resize(im, (int(im.shape[1] * k), int(im.shape[0] * k)), interpolation=cv2.INTER_AREA)
+        cv2.imwrite(os.path.join(fr, f"{n:05d}.jpg"), im, [cv2.IMWRITE_JPEG_QUALITY, 95]); n += 1
+    if n < 3:
+        shutil.rmtree(work, ignore_errors=True)
+        return 0
+    queries, owner = [], []
+    for li, t in enumerate(lines):
+        q = int(min(max(t.get("ref", lo), lo), lo + n - 1))
+        o = cv2.imread(os.path.join(proj, "cache", gid, f"{q:06d}.png"))
+        c = cv2.imread(os.path.join(proj, "clean", gid, f"{q:06d}.png"))
+        if o is None:
+            continue
+        bx = t["ref_box"]
+        box = np.zeros(o.shape[:2], np.uint8)
+        box[max(0, bx[1] - reg[1]):max(0, bx[3] - reg[1]), max(0, bx[0] - reg[0]):max(0, bx[2] - reg[0])] = 1
+        m = sam_mask(proj, gid, q)
+        if m is not None and m.shape == box.shape and (m > 0).any():
+            ink = (m > 0).astype(np.uint8) & box
+        elif c is not None:
+            ink = ((np.abs(o.astype(np.int16) - c.astype(np.int16)).max(2) > 30).astype(np.uint8)) & box
+        else:
+            ink = box
+        if ink.sum() < 30:
+            continue
+        g = cv2.cvtColor(o, cv2.COLOR_BGR2GRAY)
+        lh = max(8, bx[3] - bx[1])
+        pts = cv2.goodFeaturesToTrack(g, 160, 0.01, max(3, lh // 12), mask=cv2.dilate(ink, np.ones((3, 3), np.uint8)) * 255)
+        pts = [] if pts is None else pts.reshape(-1, 2).tolist()
+        if len(pts) < 24:                          # flat letters: points spread over the ink itself
+            ys, xs = np.nonzero(ink)
+            sel = np.linspace(0, len(xs) - 1, min(len(xs), 96 - len(pts))).astype(int)
+            pts += [[float(xs[i]), float(ys[i])] for i in sel]
+        for x, y in pts:
+            queries.append([q - lo, x * k, y * k]); owner.append(li)
+    if len(queries) < 8:
+        shutil.rmtree(work, ignore_errors=True)
+        return 0
+    log(f"CoTracker3 עוקב אחרי {len(queries)} נקודות ב-{gid}")
+    out = os.path.join(work, "tracks.npz")
+    _work({"cmd": "cotrack", "code": ct_dir(), "ckpt": _ct_ckpt(), "frames": fr, "queries": queries, "out": out},
+          progress=progress, log=log)
+    z = np.load(out)
+    tr = z["tracks"] / k; vis = z["vis"] > 0.5
+    owner = np.array(owner); qs = np.array(queries)
+    d = os.path.join(proj, "cotrack"); os.makedirs(d, exist_ok=True)
+    done = 0
+    for li, t in enumerate(lines):
+        sel = owner == li
+        if sel.sum() < 8:
+            continue
+        q = int(qs[sel][0, 0])
+        np.savez(os.path.join(d, t["id"] + ".npz"), frames=np.arange(lo, lo + n), q=lo + q,
+                 pts=qs[sel][:, 1:] / k, tracks=tr[:, sel], vis=vis[:, sel])
+        done += 1
+    shutil.rmtree(work, ignore_errors=True)
+    return done
+
+
+def cotrack_h(ct, f, ref):
+    """Homography (region coordinates) taking line points at frame ref to frame f, from CoTracker3's tracks,
+    or None when too few points are seen in both frames or they do not move as one flat thing."""
+    fr = ct["frames"]
+    if f < fr[0] or f > fr[-1] or ref < fr[0] or ref > fr[-1]:
+        return None
+
+    def pair(a, b):
+        ia, ib = int(a - fr[0]), int(b - fr[0])
+        ok = ct["vis"][ia] & ct["vis"][ib]
+        if ok.sum() < 8:
+            return None
+        A = ct["tracks"][ia][ok].astype(np.float32); B = ct["tracks"][ib][ok].astype(np.float32)
+        Hm, inl = cv2.findHomography(A, B, cv2.RANSAC, 3.0)
+        if Hm is None or inl is None or inl.sum() < max(8, 0.5 * ok.sum()):
+            M, inl = cv2.estimateAffinePartial2D(A, B, method=cv2.RANSAC, ransacReprojThreshold=3.0)
+            if M is None or inl is None or inl.sum() < max(6, 0.5 * ok.sum()):
+                return None
+            Hm = np.vstack([M, [0, 0, 1]])
+        return Hm.astype(np.float64)
+    return pair(ref, f)
+
+
+def cotrack_load(proj, tid):
+    p = os.path.join(proj, "cotrack", tid + ".npz")
+    if not os.path.exists(p):
+        return None
+    try:
+        z = np.load(p)
+        return {k: z[k] for k in ("frames", "tracks", "vis")}
+    except Exception:
+        return None

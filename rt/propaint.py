@@ -147,7 +147,7 @@ def status():
     from . import aimodels, reavideo
     if all_ready() and STATE["state"] != "installing":
         STATE.update(state="ready")
-    return dict(STATE, ready=ready(), gpu=gpu(), sam=aimodels.sam_ready(), lens=aimodels.lens_ready(), rea=reavideo.ready())
+    return dict(STATE, ready=ready(), gpu=gpu(), sam=aimodels.sam_ready(), lens=aimodels.lens_ready(), ct=aimodels.ct_ready(), rea=reavideo.ready())
 
 
 def card(proj, gid, log=print, progress=None):

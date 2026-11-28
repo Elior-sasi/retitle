@@ -223,6 +223,14 @@ def refine(proj, t, gid, lines, parts_rects=None):
     # from the reference frame (fully visible) outwards, so each frame starts from its neighbour's motion -
     # reveals and exits at the edges then start from a good guess
     ref = min(max(t["ref"], t["in"]), t["out"])
+    # CoTracker3's point tracks of this line (when it ran): geometry from the letters' own points, also
+    # while part of the title is hidden or the template match has little to hold on to
+    ct = None
+    try:
+        from . import aimodels
+        ct = aimodels.cotrack_load(proj, t["id"])
+    except Exception:
+        ct = None
     order = list(range(ref, t["out"] + 1)) + list(range(ref - 1, t["in"] - 1, -1))
     for f in order:
         if f == ref - 1:
@@ -250,6 +258,11 @@ def refine(proj, t, gid, lines, parts_rects=None):
             warped_ref = np.maximum(warped_ref, cv2.warpPerspective(src, Hm, (RW, RH)))
             refw += cv2.warpPerspective(ref_rgb * sel[..., None], Hm, (RW, RH))
             fillw = np.maximum(fillw, cv2.warpPerspective((ref_fill * sel).astype(np.float32), Hm, (RW, RH)))
+        Hc = None
+        if ct is not None and f != ref:
+            Hc = aimodels.cotrack_h(ct, f, ref)
+            if Hc is not None and not _sane(Hc, prevH["all"], h):
+                Hc = None
         for k, _ in tpls:
             tp = tsm[k]
             if tp is None or (v[3] if len(v) > 3 else 1) < 0.15:
@@ -263,11 +276,17 @@ def refine(proj, t, gid, lines, parts_rects=None):
                 near = cv2.dilate((pm > 0.5).astype(np.uint8), np.ones((int(h * 0.5) | 1, int(h * 0.5) | 1), np.uint8)) > 0
                 seen = float(((S > 0.5) & near).sum()) / max(1.0, float((pm > 0.5).sum()))
                 if seen < 0.8:
-                    Hs[k][f] = prevH[k]
-                    acc(k, full_src, prevH[k])
+                    hold = Hc if (k == "all" and Hc is not None) else prevH[k]
+                    Hs[k][f] = hold; prevH[k] = hold
+                    acc(k, full_src, hold)
                     continue
-            cands = ([prevH[k]] if prevH[k] is not None else []) + [H0]
-            best = (cands[0], _score(tp, Ssm, _scale_h(cands[0], s)))
+            cands = ([Hc] if (k == "all" and Hc is not None) else []) + \
+                ([prevH[k]] if prevH[k] is not None else []) + [H0]
+            best = max(((c, _score(tp, Ssm, _scale_h(c, s))) for c in cands), key=lambda x: x[1])
+            if Hc is not None and k == "all":
+                sc_c = _score(tp, Ssm, _scale_h(Hc, s))
+                if sc_c > best[1] - 0.03:            # the points agree with the letters: trust the points
+                    best = (Hc, sc_c)
             # simplest model first; a richer one only when it clearly fits better (flat shapes make rich models drift)
             for init in cands:
                 for kind, need in ((cv2.MOTION_AFFINE, 0.01), (cv2.MOTION_HOMOGRAPHY, 0.03)):
