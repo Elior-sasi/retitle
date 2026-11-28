@@ -53,6 +53,7 @@ Spec (JSON; sizes are relative to the letter height "em" unless marked px):
    # a stick / swoosh under the letters, starting at the right: taper = tip thickness (0.2 = pointed brush stroke), curve = sag,
    # rim = colour of its lit top face, core = a light streak through it, glint = sparkle at the tip. Match the original's stick.
  "bevel": {"size": 0.08, "angle": 135, "strength": 0.5, "light": "#rrggbb", "dark": "#rrggbb"} or null,   # rounded lit letter faces; angle = where the light comes from (135 = top left)
+ "source_texture": null,   # the original's own surface on the Hebrew faces: null = automatic (when the original's faces are textured), 0 = off, 0..1 = mix with the fill
  "light_match": 1.0,   # the original's own light (measured on its letters) is laid over the Hebrew: 1 = as in the original, 0 = off
  "lights": [{"x": 0.2, "y": 0.0, "radius": 0.8, "color": "#rrggbb", "strength": 0.4}],   # light on the letters as in the original
    # (a brighter, warmer side; the glow of a jewel or lamp on nearby letters): x, y in the letter block (0..1), radius in block sizes
@@ -394,6 +395,20 @@ def render_spec(spec, source=None, em=200):
         cs = max(0.02, float(fl.get("texture_scale", 0.15) or 0.15)) * em
         n = 0.65 * _noise(w, h, cs, seed + 5) + 0.35 * _noise(w, h, cs * 0.25, seed + 6)
         fill = fill * (1 + (n[..., None] - 0.5) * 0.7 * tex)
+    # the original's own surface (snow, fire, metal...) cut from its letters and laid over the Hebrew
+    src_tex = 0.0
+    st_ = spec.get("source_texture")
+    if source and "src" in source and source.get("letters") is not None and st_ != 0:
+        try:
+            from . import texfill
+            face = texfill.source_face(source["src"], source["letters"], [_hex(c) for c in (fl.get("colors") or [])] or None)
+            if face is not None and (st_ is not None or texfill.textured(source["src"], face)):
+                T_ = texfill.synth(source["src"], face, M, seed=seed)
+                if T_ is not None:
+                    src_tex = float(1.0 if st_ is None else st_)
+                    fill = fill * (1 - src_tex) + T_ * src_tex
+        except Exception as e:
+            print("source texture failed:", str(e)[:200])
     hl = spec.get("highlight")
     if hl:
         wd = max(1.0, float(hl.get("width", 0.05)) * em)
@@ -403,6 +418,7 @@ def render_spec(spec, source=None, em=200):
         rim = cv2.GaussianBlur(rim, (0, 0), max(0.6, wd / 4))
         fill = fill * (1 - rim[..., None]) + np.array(_hex(hl.get("color"), (255, 255, 255)), np.float32) * rim[..., None]
     lm = float(spec.get("light_match", 1.0) or 0)
+    lm *= 1 - src_tex                              # the copied surface already carries the original's light
     if lm > 0 and source and "src" in source:
         G = light_field(source)
         if G is not None:

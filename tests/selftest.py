@@ -251,6 +251,31 @@ def cotrack_test(p, t, a):
     assert not diffueraser.ready() or diffueraser.status()["ready"]
     print("cotrack: ok")
     blender_test()
+    texfill_test()
+
+
+def texfill_test():
+    """The original's surface is copied onto other letters: same grain, edge patches on edges."""
+    import numpy as np, cv2
+    from rt import texfill
+    rng = np.random.default_rng(3)
+    src = np.full((200, 400, 3), (180, 120, 60), np.uint8)
+    L = np.zeros((200, 400), np.uint8); L[40:160, 30:110] = 1; L[40:160, 160:240] = 1; L[40:160, 290:370] = 1
+    grain = cv2.GaussianBlur(rng.normal(0, 30, (200, 400)).astype(np.float32), (0, 0), 2)
+    dt = cv2.distanceTransform(L, cv2.DIST_L2, 5)
+    face = np.clip(230 + grain - 60 * (dt < 6), 0, 255)                 # snow with a darker rim
+    for c in range(3):
+        src[..., c] = np.where(L > 0, face, src[..., c])
+    f = texfill.source_face(src, L, [(230, 230, 230)])
+    assert f is not None and texfill.textured(src, f)
+    M = np.zeros((160, 300), np.float32); cv2.circle(M, (150, 80), 60, 1, -1); cv2.circle(M, (150, 80), 25, 0, -1)
+    T = texfill.synth(src, f, M)
+    assert T is not None
+    g = T.mean(2); dtm = cv2.distanceTransform((M > 0.5).astype(np.uint8), cv2.DIST_L2, 5)
+    rim, mid = g[(dtm > 0) & (dtm < 4)].mean(), g[dtm > 12].mean()
+    print(f"texfill: rim {rim:.0f} middle {mid:.0f} grain {g[dtm > 12].std():.1f}")
+    assert rim < mid - 15 and g[dtm > 12].std() > 2
+    print("texfill: ok")
 
 
 def blender_test():
