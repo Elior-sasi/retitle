@@ -88,6 +88,24 @@ def letters(proj, t, pad=6):
     for w in t.get("words") or [t["ref_box"]]:
         inside[max(0, w[1] - cy):max(0, w[3] - cy), max(0, w[0] - cx):max(0, w[2] - cx)] = 1
     m &= inside
+    # textured / snowy / 3D letters: the fill colour also matches bits of the picture around them. SAM 2's
+    # mask of the letters (when it was made) keeps only what belongs to them, and a small closing fills the
+    # texture's pin holes so the measured shape is the letters' outline, not their surface.
+    reg = t.get("region")
+    if reg and t.get("group") is not None:
+        try:
+            from .aimodels import sam_mask
+            sm = sam_mask(proj, t["group"], t["ref"])
+        except Exception:
+            sm = None
+        if sm is not None:
+            a0, b0 = cy - reg[1], cx - reg[0]
+            sc = sm[max(0, a0):a0 + m.shape[0], max(0, b0):b0 + m.shape[1]]
+            if sc.shape == m.shape and (sc > 0).sum() > 40:
+                m &= cv2.dilate((sc > 0).astype(np.uint8), np.ones((3, 3), np.uint8))
+                hh = max(3, int(0.05 * max(8, t["ref_box"][3] - t["ref_box"][1])))
+                m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (hh | 1, hh | 1)))
+                m &= cv2.dilate((sc > 0).astype(np.uint8), np.ones((3, 3), np.uint8))
     return m if m.sum() > 40 else None
 
 
@@ -790,6 +808,10 @@ def unify_fonts(T, proj=None):
         for t in pool:
             try:
                 m = letters(proj, t)
+                if m is not None:                 # the picture leaks in at the edges: not the letters' shape
+                    e = np.zeros_like(m); e[:4] = e[-4:] = 1; e[:, :4] = e[:, -4:] = 1
+                    if (m & e).sum() > 0.08 * m.sum():
+                        m = None
                 tr = traits(m) if m is not None else None
                 if tr:
                     src_tr[t["id"]] = _src_adj(tr, "latin")
@@ -802,8 +824,8 @@ def unify_fonts(T, proj=None):
             continue
         kind = bool(t.get("styled") or t.get("design"))
         for g in groups:
-            if g["kind"] == kind and _dist(sv, g["tr"], "latin") < SAME_FONT:
-                g["ls"].append(t)
+            if g["kind"] == kind and min(_dist(sv, src_tr[x["id"]], "latin") for x in g["ls"]) < SAME_FONT:
+                g["ls"].append(t)                 # close to any card of the group (single linkage)
                 break
         else:
             groups.append({"kind": kind, "tr": sv, "ls": [t]})
