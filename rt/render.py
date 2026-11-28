@@ -538,16 +538,24 @@ def build_layers(proj, only=None):
     """Render each line's Hebrew layer once (supersampled) -> layers/<id>.png + meta."""
     T = vio.load_json(os.path.join(proj, "titles.json"))
     try:                                   # looks picked before the check against the original existed
-        from . import fontmatch
+        from . import fontmatch, design
+        # only pictures drawn from their stored spec may be drawn again; one that full mode's own script or
+        # a hand edit made would lose what the spec does not hold (per-line looks, hand-placed elements)
+        own = {t["id"] for t in T["titles"] if t.get("design") and t.get("translate", True)
+               and design.drawn_from_spec(t, proj)}
+        vio.save_json(os.path.join(proj, "titles.json"), T)      # the checks are remembered
         redo = fontmatch.unify_fonts(T, proj)
         if redo:
             vio.save_json(os.path.join(proj, "titles.json"), T)
-            from . import design
             for tid in redo:              # designed cards: draw their picture again in the shared font
+                if tid not in own:
+                    print("not redrawn (made outside the spec):", tid)
+                    continue
                 try:
                     design.rerender(proj, tid)
                 except Exception as e:
                     print("rerender", tid, e)
+            T = vio.load_json(os.path.join(proj, "titles.json"))
             only = None
         try:                               # Blender arrived after these titles were drawn: draw the 3D ones again
             from . import blender
@@ -557,6 +565,9 @@ def build_layers(proj, only=None):
                     if not t.get("translate", True) or t.get("blender_3d") == blender.VERSION or not blender.is_3d(t):
                         continue
                     if (t.get("design") or {}).get("extrude") and (t.get("layer") or {}).get("path"):
+                        if t["id"] not in own:     # a picture made outside the spec keeps its own side
+                            t["blender_3d"] = blender.VERSION
+                            continue
                         try:
                             design.rerender(proj, t["id"])
                         except Exception as e:

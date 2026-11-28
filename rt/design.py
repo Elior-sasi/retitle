@@ -406,7 +406,13 @@ def render_spec(spec, source=None, em=200):
                 T_ = texfill.synth(source["src"], face, M, seed=seed)
                 if T_ is not None:
                     src_tex = float(1.0 if st_ is None else st_)
-                    fill = fill * (1 - src_tex) + T_ * src_tex
+                    # only its light and shade: the design's own colours stay (a word in orange, a gradient),
+                    # and a bit of picture caught with the original's letters cannot tint the Hebrew
+                    lum = T_ @ np.array([0.299, 0.587, 0.114], np.float32)
+                    base = float(np.median(lum[M > 0.5])) if (M > 0.5).any() else 0.0
+                    if base > 1:
+                        detail = np.clip(lum / base, 0.3, 1.8)[..., None]
+                        fill = fill * (1 + src_tex * (detail - 1))
         except Exception as e:
             print("source texture failed:", str(e)[:200])
     hl = spec.get("highlight")
@@ -904,13 +910,51 @@ def design_card(proj, gid, api_key, log=print, progress=None):
     return spec, rel, lines, card_box(lines)
 
 
+def spec_hash(spec):
+    """Which spec a design picture was drawn from (render_spec): a picture made any other way (full mode's
+    own script, an edit by hand) carries no hash or another one, and is never redrawn behind its back."""
+    import hashlib
+    return hashlib.sha1(json.dumps(spec or {}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def drawn_from_spec(t, proj=None):
+    """Was t's design picture drawn from its stored spec? Pictures from before the hash existed are
+    checked once: the spec is drawn again and its outline compared with the stored picture's."""
+    L = t.get("layer") or {}
+    if not t.get("design") or not L.get("path"):
+        return False
+    if L.get("spec"):
+        return L["spec"] == spec_hash(t["design"])
+    if not proj:
+        return False
+    try:
+        old = Image.open(os.path.join(proj, L["path"])).convert("RGBA")
+        _, lines = card(proj, t["group"])
+        cr = crops(proj, [x for x in lines if x["id"] == t["id"] or x.get("design_member") == t["id"]] or lines)
+        new = render_spec(t["design"], cr)
+        A = np.array(old); B = np.array(new.resize(old.size, Image.LANCZOS))
+        a = A[..., 3] > 127; b = B[..., 3] > 127
+        iou = (a & b).sum() / max(1, (a | b).sum())
+        # same outline but other colours (a word coloured by a script, a hand-painted part) is not the spec
+        m = (A[..., 3] > 200) & (B[..., 3] > 200)
+        la = cv2.cvtColor(np.ascontiguousarray(A[..., :3]), cv2.COLOR_RGB2LAB).astype(np.float32)
+        lb = cv2.cvtColor(np.ascontiguousarray(B[..., :3]), cv2.COLOR_RGB2LAB).astype(np.float32)
+        off = float((np.linalg.norm(la - lb, axis=-1)[m] > 40).mean()) if m.any() else 1.0
+    except Exception as e:
+        print("spec check", t.get("id"), e)
+        return False
+    # measured on Ice Age: pictures from the spec 0.04-0.06 off (texture, Blender), a scripted orange word 0.22
+    L["spec"] = spec_hash(t["design"]) if iou > 0.8 and off < 0.12 else "outside"
+    return L["spec"] != "outside"
+
+
 def apply(proj, lines, spec, rel, box):
     """The design goes on the first line (whole card box); the other lines of the card are erased only."""
     T = vio.load_json(os.path.join(proj, "titles.json"))
     ids = [t["id"] for t in lines]
     for t in T["titles"]:
         if t["id"] == ids[0]:
-            t["layer"] = {"type": "image", "path": rel, "box": box, "design": True}
+            t["layer"] = {"type": "image", "path": rel, "box": box, "design": True, "spec": spec_hash(spec)}
             t["design"] = spec
             t.pop("mode", None); t["translate"] = True
             # the picture stays as long as any line of the card is on screen
@@ -978,4 +1022,6 @@ def rerender(proj, tid):
     cr = crops(proj, [x for x in lines if x["id"] == tid or x.get("design_member") == tid] or lines)
     img = render_spec(t["design"], cr)
     save(img, os.path.join(proj, t["layer"]["path"]))
+    t["layer"]["spec"] = spec_hash(t["design"])
+    vio.save_json(os.path.join(proj, "titles.json"), T)
     return t["layer"]["path"]
