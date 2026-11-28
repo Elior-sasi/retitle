@@ -395,8 +395,8 @@ def ensure_blender(proj):
     from . import blender
     if blender.ready() or settings().get("blender") is False:
         return
-    T = vio.load_json(os.path.join(proj, "titles.json"), [])
-    if not any(t.get("translate", True) and blender.is_3d(t) for t in T):
+    T = vio.load_json(os.path.join(proj, "titles.json"), {"titles": []})
+    if not any(t.get("translate", True) and blender.is_3d(t) for t in T.get("titles", [])):
         return
     STATE.update(stage="מוריד את Blender לכותרות תלת-ממד (פעם אחת)")
     log("נמצאה כותרת תלת-ממדית - מוריד את Blender (פעם אחת, בערך 400MB)")
