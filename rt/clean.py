@@ -440,6 +440,17 @@ def clean_frame(proj, gid, f, lines, reg, cuts, n, lo, hi, K=14, thr_res=14.0, s
     img = _load(proj, gid, f)
     H, W = img.shape[:2]
     M0 = frame_mask(img, f, lines, reg)
+    try:                                   # the textless file: the real picture behind the title, nothing guessed
+        from . import textless
+        tl = textless.plate(proj, gid, f, img.shape)
+        if tl is not None:
+            zone = textless._title_zone(lines, reg, img.shape, proj, gid, f)
+            zone |= cv2.dilate(M0, np.ones((41, 41), np.uint8))
+            out, M = textless.erase(img, tl, M0, zone)
+            LEFT[f] = 0
+            return out, 0.0, M
+    except Exception as e:
+        print("textless", gid, f, str(e)[:120])
     sm = _sam(proj, gid, f, M0.shape)
     limit = None
     if sm is not None:                     # SAM 2 followed the whole letters (3D side, bevel, glow) through the card
@@ -845,6 +856,11 @@ def run(proj, only=None, progress=None):
         extend_logos(proj, T)
     except Exception as e:
         print("extend_logos", e)
+    try:                                   # a textless file attached: its plates first (matched and lined up once)
+        from . import textless
+        textless.prepare(proj, only=only)
+    except Exception as e:
+        print("textless prepare failed:", str(e)[:200])
     stats = vio.load_json(os.path.join(proj, "clean_stats.json"), {})
     built = {}
     todo = {}

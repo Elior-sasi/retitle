@@ -173,6 +173,33 @@ def never_seen_test(d):
     white = float((outs[1][m].min(1) > 235).mean())
     print(f"never-seen: synth {st['synth_max']}, error {err:.1f}, flicker {flick:.1f}, white left {white:.3f}, {time.time() - t0:.0f}s")
     assert st["synth_max"] > 0.8 and err < 20 and flick < 8 and white < 0.01, (st, err, flick, white)
+    # the same shot from a textless file: smaller, with other footage before it - matched, lined up, and
+    # the real background put back (far better than the synthesis above)
+    from rt import textless
+    tlc = os.path.join(d, "ns_textless.mp4")
+    TWs, THs = 720, 406
+    p = subprocess.Popen([ff, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{TWs}x{THs}", "-r", "24",
+                          "-i", "-", "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p", tlc], stdin=subprocess.PIPE)
+    other = cv2.GaussianBlur(np.clip(r.uniform(0, 255, (H, W, 3)), 0, 255).astype(np.float32), (0, 0), 25)
+    for f in range(20):
+        p.stdin.write(cv2.resize(np.clip(other + f * 2, 0, 255).astype(np.uint8), (TWs, THs)).tobytes())
+    for f in range(N):
+        p.stdin.write(cv2.resize(truth[f].astype(np.uint8), (TWs, THs), interpolation=cv2.INTER_AREA).tobytes())
+    p.stdin.close(); p.wait()
+    textless.set_path(pj, tlc)
+    clean.run(pj)
+    st2 = vio.load_json(os.path.join(pj, "textless", "cards.json"))
+    assert st2.get(t["group"], {}).get("ok"), st2
+    mp = vio.load_json(os.path.join(pj, "textless", "map.json"))
+    assert mp["40"][0] >= 20, mp["40"]                  # 20 other frames come first in the textless file
+    o2 = cv2.imread(os.path.join(pj, "clean", t["group"], "000040.png")).astype(np.float32)
+    err2 = float(np.abs(o2 - truth[40][y0:y1, x0:x1]).max(2)[m].mean())
+    white2 = float((o2[m].min(1) > 235).mean())
+    print(f"textless: error {err2:.1f} (synthesis {err:.1f}), white left {white2:.3f}")
+    assert err2 < 9 and err2 < err and white2 < 0.005, (err2, err, white2)
+    from rt import design
+    cr = design.crops(pj, [t])
+    assert cr["real_clean"]
 
 
 def motion_test(d):
@@ -253,6 +280,53 @@ def cotrack_test(p, t, a):
     blender_test()
     texfill_test()
     line_look_test()
+    srclook_test()
+
+
+def srclook_test():
+    """What the original looks like, measured: a plain font measures plain; rounded corners, a light on the
+    bottom edge and a 3D side are found; the textless matcher finds frames in another order."""
+    import numpy as np, cv2
+    from PIL import Image, ImageDraw
+    from rt import srclook, render, textless
+    img = Image.new("L", (1000, 240), 0); dr = ImageDraw.Draw(img)
+    dr.text((30, 20), "IN AGES", font=render._font("Heebo", 170, 900, None), fill=255)
+    a = (np.array(img) > 127).astype(np.uint8)
+    h = srclook.letter_height(a)
+    assert srclook.letter_wobble(a, h) is None, srclook.letter_wobble(a, h)
+    r0 = srclook.corner_radius(a, h)
+    R = srclook.round_mask(a.astype(np.float32), 0.12 * h) > 0.5
+    r1 = srclook.corner_radius(R, h)
+    print("corners", round(r0, 1), "->", round(r1, 1))
+    assert r1 > r0 * 1.5, (r0, r1)
+    M2 = srclook.match_round(a.astype(np.float32), 0.1 * h, h) > 0.5
+    r2 = srclook.corner_radius(M2, h)
+    assert abs(r2 - 0.1 * h) < 0.06 * h, (r2, 0.1 * h)
+    # white faces, a peach line on their bottom edge, a blue side below
+    src = np.full((240, 1000, 3), (200, 140, 80), np.uint8)                       # BGR sky
+    side = np.zeros_like(a)
+    for k in range(1, 22):
+        side = np.maximum(side, np.roll(a, k, 0))
+    side = side & (1 - a)
+    src[side > 0] = (190, 120, 30)
+    src[a > 0] = (245, 245, 245)
+    bottom = a & (1 - np.roll(a, -5, 0))
+    src[bottom > 0] = (150, 180, 240)                                             # peach (BGR)
+    letters = ((a + side) > 0).astype(np.uint8)
+    face = (a & (1 - bottom)).astype(np.uint8)
+    rim = srclook.bottom_rim(src, a, h)
+    assert rim and rim["color"][0] > rim["color"][2], rim                         # warm: more red than blue
+    S = srclook.side_mask(src, None, letters, face, h=h)
+    dep = srclook.side_depth(face, S, h)
+    assert S is not None and 15 <= dep <= 30, dep
+    # textless frames found in another order, after other footage
+    rng = np.random.default_rng(3)
+    Sx = rng.integers(0, 255, (30, 54, 96)).astype(np.uint8)
+    Sx = np.stack([cv2.GaussianBlur(x, (0, 0), 2) for x in Sx])
+    Tx = np.concatenate([rng.integers(0, 255, (10, 54, 96)).astype(np.uint8), Sx[15:], Sx[:15]])
+    mp = textless.match(Sx, Tx, list(range(30)))
+    assert mp[0][0] == 25 and mp[20][0] == 15, (mp[0], mp[20])
+    print("srclook ok")
 
 
 def line_look_test():

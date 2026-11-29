@@ -2105,6 +2105,9 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/diffueraser":
             from . import diffueraser
             return self._send(200, diffueraser.status())
+        if u.path == "/api/textless":
+            from . import textless
+            return self._send(200, textless.status(STATE["proj"]) if STATE["proj"] else {"path": None})
         if u.path == "/api/settings":
             s = settings(); s["api_key_set"] = s.get("api_key_saved", False); s["api_key"] = ""
             s["gh_token_set"] = bool(s.get("gh_token")); s["gh_token"] = ""
@@ -2209,6 +2212,19 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"proj": STATE["proj"] if p else None, "file": STATE.get("file")})
         if u.path == "/api/open":
             return self._send(200, {"proj": open_project(b["video"])})
+        if u.path == "/api/textless":                  # attach / remove the textless version of the video
+            from . import textless
+            if not STATE["proj"]:
+                return self._send(200, {"path": None})
+            if b.get("act") == "clear":
+                with LOCK:
+                    textless.set_path(STATE["proj"], None)
+            else:
+                p = b.get("path") or pick_file("video")
+                if p:
+                    with LOCK:
+                        textless.set_path(STATE["proj"], p)
+            return self._send(200, textless.status(STATE["proj"]))
         if u.path == "/api/queue":
             act = b.get("act")
             if act == "add":

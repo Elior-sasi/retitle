@@ -60,6 +60,13 @@ Spec (JSON; sizes are relative to the letter height "em" unless marked px):
  "bevel": {"size": 0.08, "angle": 135, "strength": 0.5, "light": "#rrggbb", "dark": "#rrggbb"} or null,   # rounded lit letter faces; angle = where the light comes from (135 = top left)
  "source_texture": null,   # the original's own surface on the Hebrew faces: null = automatic (when the original's faces are textured), 0 = off, 0..1 = mix with the fill
  "light_match": 1.0,   # the original's own light (measured on its letters) is laid over the Hebrew: 1 = as in the original, 0 = off
+ # Measured on the original and filled in by the engine when you leave them out (set a value to override, false to stop):
+ # edges.round (corner radius, of the letters' height - only when the original is rounder than the Hebrew font),
+ # edges.rough, letters jitter (letters that tilt and wobble), "rim_light" {"color", "width", "strength"} (a light of
+ # another colour on the faces' bottom edge), extrude.edge_light (the line where face meets side), the extrude's depth
+ # ("auto_depth": false to keep yours), extrude.source_texture (the original's side surface copied by depth: null auto,
+ # 0 off), glow (light spilling around the letters, with a real background) and each line's size when lines have looks
+ # of their own ("match_lines": false to keep yours). "auto_look": false turns all of it off for this design.
  "lights": [{"x": 0.2, "y": 0.0, "radius": 0.8, "color": "#rrggbb", "strength": 0.4}],   # light on the letters as in the original
    # (a brighter, warmer side; the glow of a jewel or lamp on nearby letters): x, y in the letter block (0..1), radius in block sizes
  "transplants": [{"box": [x0, y0, x1, y1], "line": 0, "letter": 2, "mode": "in"|"replace"|"part", "rx": 0.5, "ry": 0.5, "scale": 0.4}]   # copy an element from the ORIGINAL image (pixel box in image 1) onto a Hebrew letter (index in the line, right to left from 0), centred at rx, ry of that letter, scale = height relative to the letter. "in": inside the letter - ONLY into a closed hole of that letter (ם ס ט), never on top of strokes. "replace": the element takes the letter's place (the letter is removed), for an element that stands for a letter in the original (a jewel as the O): pick the Hebrew letter with the same sound or shape (O -> ו, I -> י), so the word still reads. "block": any other element of the original that is not a letter (a caret, a star, a paw print, a ribbon, a crown, a sparkle, a stick you would rather copy than draw) - copied as it is and placed at rx, ry of the whole Hebrew letter block (0..1, may be outside), scale = its height relative to the block height, "mirror": true to flip it for right-to-left. "part": the element takes the place of the letter's detached part (the short left leg of ה, the leg of ק). With no fitting letter, leave the element out
@@ -150,8 +157,17 @@ def crops(proj, lines, margin=0.35):
     x1, y1 = min(src.shape[1], box[2] - ox + m), min(src.shape[0], box[3] - oy + m)
     s = src[y0:y1, x0:x1].copy()
     cl, (cx, cy) = _frame(proj, "clean", t0)
-    if cl is not None and cl.shape == src.shape:
-        c = cl[y0:y1, x0:x1].copy()
+    real = False
+    tlp = None
+    try:
+        from . import textless
+        tlp = textless.plate(proj, t0["group"], int(t0["ref"]), src.shape)
+    except Exception:
+        tlp = None
+    if tlp is not None:                                # the textless file's own picture: the real background
+        c = tlp[y0:y1, x0:x1].copy(); real = True
+    elif cl is not None and cl.shape == src.shape:
+        c = cl[y0:y1, x0:x1].copy(); real = True
     else:
         # preview background: erase the letters with a quick inpaint (the real one comes from the build)
         mk = np.zeros(s.shape[:2], np.uint8)
@@ -171,8 +187,21 @@ def crops(proj, lines, margin=0.35):
         c = _quick_fill(s, mk)
     diff = cv2.GaussianBlur(np.abs(s.astype(np.int16) - c.astype(np.int16)).max(2).astype(np.uint8), (3, 3), 0)
     letters = (diff > 40).astype(np.uint8)
+    try:                                               # SAM 2 knows where the letters are: a background the
+        from .aimodels import sam_mask                 # quick erase got wrong is not "letters"
+        sm = sam_mask(proj, t0["group"], int(t0["ref"]))
+        if sm is not None and sm.shape == src.shape[:2]:
+            r = max(5, int(0.12 * h)) | 1
+            near = cv2.dilate((sm[y0:y1, x0:x1] > 127).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r, r)))
+            if near.sum() > 200:
+                letters = letters & near
+    except Exception:
+        pass
     inner = [box[0] - ox - x0, box[1] - oy - y0, box[2] - ox - x0, box[3] - oy - y0]
-    return {"src": s, "clean": c, "letters": letters, "box": inner, "origin": (ox + x0, oy + y0)}
+    src_lines = [{"he": (t.get("he") or "").strip(), "text": t.get("src") or t.get("text") or "",
+                  "h": float((t.get("text_box") or t["box"])[3] - (t.get("text_box") or t["box"])[1])} for t in lines]
+    return {"src": s, "clean": c, "letters": letters, "box": inner, "origin": (ox + x0, oy + y0), "real_clean": real,
+            "src_lines": src_lines}
 
 
 def light_field(source):
@@ -409,12 +438,144 @@ LINE_STYLE = ("fill", "outlines", "extrude", "bevel", "shadow", "glow", "highlig
               "source_texture", "light_match", "lights")
 
 
+def _same_colours(px, cols, thr=32.0):
+    """Are the design's fill colours the original's own (median of the copied surface close to one of them)?"""
+    try:
+        if len(px) < 50 or not cols:
+            return False
+        m = np.median(px, 0).astype(np.uint8)[None, None]
+        lab = cv2.cvtColor(m, cv2.COLOR_RGB2LAB).astype(np.float32)[0, 0]
+        cl = cv2.cvtColor(np.array([[np.clip(c, 0, 255) for c in cols]], np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)[0]
+        return float(np.min(np.linalg.norm(cl - lab, axis=1))) < thr
+    except Exception:
+        return False
+
+
+def _auto_spec(spec, look, em):
+    """Fill in what the original shows and the spec leaves open (never overrides a set value)."""
+    if not look or not look.get("h"):
+        return spec
+    sp = dict(spec)
+    hf = 0.72 * em                                     # Hebrew letter height at this em (about)
+    ed = dict(sp.get("edges") or {})
+    r = look.get("rough")
+    if "rough" not in ed and r and r > 0.0035:
+        ed["rough"] = round(min(6.0, (r - 0.0022) * hf * 3.0) * 200 / em, 2)
+        sp["edges"] = ed
+    wb = look.get("wobble")
+    if wb and not sp.get("letters"):
+        sp["letters"] = {"rot": round(min(6.0, wb["rot"] * 1.7), 2), "scale": round(min(0.12, wb["scale"] * 1.7), 3),
+                         "dy": round(min(0.06, wb["dy"] * 1.7 * 0.72), 3), "seed": 7}
+    ex = sp.get("extrude")
+    if ex:
+        ex = dict(ex)
+        jl = look.get("junction")
+        if jl and not ex.get("edge_light") and ex.get("edge_light", None) is not False:
+            ex["edge_light"] = "#%02x%02x%02x" % tuple(jl["color"])
+            ex["edge_width"] = round(max(0.01, min(0.05, jl["width"] * 0.72)), 3)
+        dep = look.get("depth")
+        if dep and ex.get("auto_depth", True) is not False:
+            cur = float(np.hypot(float(ex.get("dx", 0) or 0), float(ex.get("dy", 0.06) or 0))) * em
+            tgt = float(np.clip(dep, 0.03, 0.3)) * hf
+            if cur > 0 and not (0.75 < tgt / cur < 1.33):
+                f = tgt / cur
+                ex["dx"] = round(float(ex.get("dx", 0) or 0) * f, 4); ex["dy"] = round(float(ex.get("dy", 0.06) or 0) * f, 4)
+                ds_ = float(ex.get("depth_scale", 1.0) or 1.0)
+                if ds_ != 1.0:                         # the perspective's pull lengthens the side as well
+                    ex["depth_scale"] = round(1 - (1 - ds_) * f, 4)
+                ex["steps"] = int(max(int(ex.get("steps", 8) or 8), min(40, tgt / 2)))
+        sp["extrude"] = ex
+    gl = look.get("glow")
+    if gl and not sp.get("glow") and sp.get("glow", None) is not False:
+        sp["glow"] = {"color": "#%02x%02x%02x" % tuple(gl["color"]), "size": round(gl["size"] * 0.72, 3),
+                      "opacity": round(gl["opacity"], 2)}
+    return sp
+
+
+def _src_line(source, text):
+    """The original line a Hebrew line translates (by the title's Hebrew), or None."""
+    t = (text or "").strip()
+    for sl in (source or {}).get("src_lines") or []:
+        if sl["he"] and (sl["he"] == t or sl["he"].replace(" ", "") == t.replace(" ", "")):
+            return sl
+    return None
+
+
+def _src_h(spec, source):
+    """The original letters' height for this drawing: its own line's (per-line pass) or the card's median."""
+    sls = (source or {}).get("src_lines") or []
+    if not sls:
+        return None
+    i = spec.get("_only_line")
+    if len(sls) == 1 and i is None:
+        return sls[0]["h"]
+    return None
+
+
+def _match_line_sizes(spec, lines, source):
+    """Lines with looks of their own (snowy ICE AGE over lava BOILING POINT): each line's height follows the
+    original's line in that look, measured on the original's pixels of those colours (face + its side).
+    Lines in one look are left as designed (nothing tells their letters apart reliably)."""
+    if not source or source.get("letters") is None or spec.get("match_lines") is False or len(lines) < 2:
+        return lines
+    try:
+        from . import srclook
+        cols = []
+        for ln in lines:
+            fc = (ln.get("fill") or spec.get("fill") or {}).get("colors") or []
+            cols.append([_hex(c) for c in fc])
+        if any(not c for c in cols):
+            return lines
+        labs = [cv2.cvtColor(np.array([c], np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)[0].mean(0) for c in cols]
+        for i in range(len(labs)):
+            for j in range(i + 1, len(labs)):
+                if np.linalg.norm(labs[i] - labs[j]) < 35:
+                    return lines
+        hs, ws = [], []
+        for i, c in enumerate(cols):
+            oth = [x for j, cc in enumerate(cols) if j != i for x in cc if x not in c] or None
+            m = srclook.measure(source, c, exclude=oth)
+            f = m.get("face")
+            if f is None:
+                return lines
+            whole = (f > 0) | ((m["side"] > 0) if m.get("side") is not None else False)
+            ys, xs = np.nonzero(whole)
+            if len(ys) < 200:
+                return lines
+            hs.append(float(np.percentile(ys, 95) - np.percentile(ys, 5)))
+            ws.append(float(np.percentile(xs, 99) - np.percentile(xs, 1)))
+        # the Hebrew lines' own widths (a lockup is read by its width as much as by its height)
+        hw = []
+        for i in range(len(lines)):
+            Mi, _, _ = letter_mask(dict(spec, lines=[dict(lines[i], scale=1.0)]), 100)
+            xs_ = np.nonzero((Mi > 0.3).any(0))[0]
+            hw.append(float(xs_.max() - xs_.min() + 1) if len(xs_) else 0.0)
+        out = [dict(ln) for ln in lines]
+        s0 = float(out[0].get("scale", 1.0) or 1.0)
+        for i in range(1, len(out)):
+            want_h = s0 * hs[i] / hs[0]
+            want = want_h
+            if hw[0] > 0 and hw[i] > 0:
+                want_w = s0 * (ws[i] / ws[0]) * (hw[0] / hw[i])
+                want = float(np.clip(want_w, want_h * 0.9, want_h * 1.4))
+            cur = float(out[i].get("scale", 1.0) or 1.0)
+            if not (0.85 < want / cur < 1.18):
+                out[i]["scale"] = round(float(np.clip(want, cur * 0.7, cur * 1.5)), 3)
+        return out
+    except Exception as e:
+        print("line sizes failed:", str(e)[:200])
+        return lines
+
+
 def render_spec(spec, source=None, em=200):
     """spec -> RGBA PIL image (tight). source: {"src": BGR crop} for transplants.
     A line that carries its own look (any LINE_STYLE key, e.g. a lava second line under a snowy first) is
     drawn alone in its place with the card's look plus its own, and the lines are stacked with the first on
     top (its side and shadow fall over the lines below, as in a film logo)."""
     lines = spec.get("lines") or []
+    if spec.get("_only_line") is None and not spec.get("_sized"):
+        lines = _match_line_sizes(spec, lines, source)
+        spec = dict(spec, lines=lines, _sized=True)
     if spec.get("_only_line") is None and any(any(k in ln for k in LINE_STYLE + ("words",)) for ln in lines):
         out, ink = None, None
         passes = []
@@ -422,6 +583,10 @@ def render_spec(spec, source=None, em=200):
             sp = dict(spec)
             sp.update({k: v for k, v in lines[i].items() if k in LINE_STYLE})
             sp["_only_line"] = i; sp["_nocrop"] = True
+            mine = [_hex(c) for c in ((sp.get("fill") or {}).get("colors") or [])]
+            others = [_hex(c) for j, ln in enumerate(lines) if j != i
+                      for c in ((ln.get("fill") or spec.get("fill") or {}).get("colors") or [])]
+            sp["_other_fills"] = [c for c in others if c not in mine] or None
             if i != 0:
                 sp["transplants"] = [tr for tr in spec.get("transplants") or [] if int(tr.get("line", 0)) == i]
             else:
@@ -450,8 +615,33 @@ def render_spec(spec, source=None, em=200):
         if ink:
             out.info["ink"] = ",".join(str(v) for v in ink)
         return out
+    look = {}
+    if source and spec.get("auto_look", True) is not False and source.get("letters") is not None:
+        try:
+            from . import srclook
+            look = srclook.measure(source, [_hex(c) for c in ((spec.get("fill") or {}).get("colors") or [])] or None,
+                                   exclude=spec.get("_other_fills"), h_hint=_src_h(spec, source))
+        except Exception as e:
+            print("srclook failed:", str(e)[:200])
+        spec = _auto_spec(spec, look, em)
     M, boxes, pad = letter_mask(spec, em)
     h, w = M.shape
+    h_he = 0.0
+    if look.get("h"):
+        from . import srclook
+        h_he = srclook.letter_height(M > 0.5)
+        ed0 = spec.get("edges") or {}
+        try:
+            if ed0.get("round") is None and look.get("round") and h_he > 8:
+                # the original's corners are rounder than the Hebrew font's (snow, clay, soft letters)
+                M = srclook.match_round(M, min(0.12, look["round"]) * h_he, h_he)
+            elif ed0.get("round"):
+                M = srclook.round_mask(M, float(ed0["round"]) * em)
+        except Exception as e:
+            print("round failed:", str(e)[:200])
+    elif (spec.get("edges") or {}).get("round"):
+        from . import srclook
+        M = srclook.round_mask(M, float(spec["edges"]["round"]) * em)
     trs = [dict(tr) for tr in spec.get("transplants") or []]
     for tr in trs:
         if tr.get("mode") == "part":
@@ -537,7 +727,11 @@ def render_spec(spec, source=None, em=200):
                     # and a bit of picture caught with the original's letters cannot tint the Hebrew
                     lum = T_ @ np.array([0.299, 0.587, 0.114], np.float32)
                     base = float(np.median(lum[M > 0.5])) if (M > 0.5).any() else 0.0
-                    if base > 1:
+                    if _same_colours(T_[M > 0.5], cols):
+                        # the design asks for the original's own colours (lava, gold): copy them as they are,
+                        # cracks, glowing seams and all, not only their light and shade
+                        fill = fill * (1 - src_tex) + T_ * src_tex
+                    elif base > 1:
                         detail = np.clip(lum / base, 0.3, 1.8)[..., None]
                         fill = fill * (1 + src_tex * (detail - 1))
         except Exception as e:
@@ -550,6 +744,17 @@ def render_spec(spec, source=None, em=200):
         rim = np.clip(M - _shift(M, d[0], d[1]), 0, 1)
         rim = cv2.GaussianBlur(rim, (0, 0), max(0.6, wd / 4))
         fill = fill * (1 - rim[..., None]) + np.array(_hex(hl.get("color"), (255, 255, 255)), np.float32) * rim[..., None]
+    rim = look.get("rim") if not spec.get("highlight") and spec.get("rim_light", True) is not False else None
+    if isinstance(spec.get("rim_light"), dict):
+        rim = spec["rim_light"]
+    if rim and h_he > 8:
+        # light of another colour along the faces' bottom edge (the sunset from below), fading upwards
+        from . import srclook
+        wpx = max(1.0, float(rim.get("width", 0.05)) * h_he)
+        Dn = srclook._run_below(M > 0.5, int(wpx * 3) + 2).astype(np.float32)
+        wgt = np.where(Dn >= 0, np.exp(-(Dn / wpx) ** 2), 0) * float(rim.get("strength", 0.6))
+        wgt = cv2.GaussianBlur(wgt.astype(np.float32), (0, 0), 0.8)[..., None]
+        fill = fill * (1 - wgt) + np.array(rim.get("color") or (255, 190, 150), np.float32) * wgt
     lm = float(spec.get("light_match", 1.0) or 0)
     lm *= 1 - src_tex                              # the copied surface already carries the original's light
     if lm > 0 and source and "src" in source:
@@ -687,6 +892,25 @@ def render_spec(spec, source=None, em=200):
         if BL is not None:                           # Blender's side: its own colour and coverage
             col = BL[0]
             out_a = np.clip(BL[1] - grown, 0, 1)
+        side_t = None
+        if look.get("side") is not None and ex.get("source_texture", None) != 0:
+            try:
+                # the original's own side (clear ice, rock, burnt crust) copied onto the Hebrew side
+                from . import texfill
+                tgt = (out_a > 0.3).astype(np.float32)
+                if tgt.sum() > 200 and look.get("side_guide") is not None:
+                    side_t = texfill.synth(source["src"], look["side"], tgt, seed=seed + 11,
+                                           guide_s=look["side_guide"], guide_t=tm)
+            except Exception as e:
+                print("side texture failed:", str(e)[:200])
+        if side_t is not None and ex.get("source_texture") is None and look.get("side_mixed"):
+            side_t = None                            # the picked side holds two materials (background caught in): not copied
+        if side_t is not None:
+            k_ = float(ex.get("source_texture") if ex.get("source_texture") is not None else 0.85)
+            lum_c = col @ np.array([0.299, 0.587, 0.114], np.float32)
+            med_c = float(np.median(lum_c[out_a > 0.3])) if (out_a > 0.3).any() else 1.0
+            shade_ = np.clip(lum_c / max(1.0, med_c), 0.6, 1.4)[..., None] if BL is not None else 1.0
+            col = col * (1 - k_) + np.clip(side_t * shade_, 0, 255) * k_
         out[..., :3] = out[..., :3] * (1 - out_a[..., None]) + col * out_a[..., None]
         out[..., 3] = out[..., 3] * (1 - out_a) + out_a
         if ex.get("edge_light"):                     # the light line where the face meets the side

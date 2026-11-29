@@ -485,6 +485,10 @@ table.cmp{width:100%;border-collapse:collapse}table.cmp th,table.cmp td{border-b
 <label class="chk"><input type="checkbox" id="au-rv" aria-describedby="au-rv-d"> לעצור לאישור התרגום שלי לפני הגרפיקה</label>
 <p class="note" id="au-rv-d" style="padding:0">אחרי התרגום ייפתח חלון עם כל הכותרות. אפשר לתקן את העברית, ורק אחרי "המשך" מתחילות המחיקה והעיצוב. שורות שתיקנת נשארות כמו שכתבת - Claude לא ישנה אותן.</p>
 <p class="note" style="padding:0">במצב המלא Claude ממשיך לבדוק ולתקן עד שהוא מאשר את כל הכרטיסים (לכל היותר 10 סבבים).</p></fieldset>
+<fieldset class="opts"><legend>קובץ נקי (לא חובה)</legend>
+<p class="note" id="tl-d" style="padding:0">אם יש לך את אותו וידאו בלי הכותרות (textless), התוכנה תיקח ממנו את הרקע האמיתי במקום לנחש, ותמדוד ממנו את האותיות המקוריות במדויק. הסדר והרזולוציה לא חייבים להיות זהים.</p>
+<p id="tl-st" role="status" style="margin:.4em 0"></p>
+<button class="qbtn" id="tl-pick" aria-describedby="tl-d">בחר קובץ נקי...</button> <button class="qbtn" id="tl-clear" hidden>הסר קובץ נקי</button></fieldset>
 <h3 class="sub">הסדר</h3><ol id="au-plan" class="plan"></ol><p class="note" id="au-note" role="status"></p>
 <p class="note">שלבים שכבר בוצעו מדולגים. אפשר לעבוד על דברים אחרים בזמן הריצה, ולבטל בכל רגע.</p></div>
 <div class="df"><button class="qbtn" id="au-queue">לתור עבודה...</button><button class="qbtn" id="au-cancel">סגור</button><button class="cta" id="au-go">התחל</button></div></dialog>
@@ -929,7 +933,13 @@ async function planAuto(){if(autoMode()==='agent'){const s=await api('/api/setti
   $('#au-plan').replaceChildren(...pp.map(n=>el('li',{text:n})));
   $('#au-note').textContent=r.key?'':'אין מפתח Claude בהעדפות - התרגום האוטומטי ידולג (אפשר להוסיף מפתח בהעדפות).';
   $('#au-go').disabled=!(r.parts||[]).length}
-function openAuto(){if(!S.proj)return say('פתח וידאו קודם');$('#au-yt').value=(S.data&&S.data.project&&S.data.project.youtube)||'';openDlg('#d-auto');planAuto()}
+function openAuto(){if(!S.proj)return say('פתח וידאו קודם');$('#au-yt').value=(S.data&&S.data.project&&S.data.project.youtube)||'';openDlg('#d-auto');planAuto();tlShow()}
+function tlPaint(r){const has=!!(r&&r.path);const ok=r&&r.cards?Object.values(r.cards).filter(x=>x).length:0,all=r&&r.cards?Object.keys(r.cards).length:0;
+  $('#tl-st').textContent=has?('קובץ נקי: '+r.name+(all?' - '+ok+' מתוך '+all+' כרטיסים נמצאו בו':' - ייבדק בבנייה הבאה')):'אין קובץ נקי - המחיקה תשחזר את הרקע לבד.';
+  $('#tl-clear').hidden=!has;$('#tl-pick').textContent=has?'החלף קובץ נקי...':'בחר קובץ נקי...'}
+async function tlShow(){try{tlPaint(await api('/api/textless'))}catch(e){}}
+$('#tl-pick').onclick=async()=>{const r=await api('/api/textless',{act:'pick'});tlPaint(r);if(r.path)say('הקובץ הנקי צורף. הכרטיסים ייבנו מחדש איתו.')}
+$('#tl-clear').onclick=async()=>{tlPaint(await api('/api/textless',{act:'clear'}));say('הקובץ הנקי הוסר')}
 $('#au-t').onchange=planAuto;$('#au-d').onchange=planAuto;$('#au-m1').onchange=planAuto;$('#au-m2').onchange=planAuto;$('#au-cancel').onclick=()=>$('#d-auto').close();
 $('#au-go').onclick=()=>{$('#d-auto').close();const rv=$('#au-rv').checked;try{localStorage.setItem('rt_review',rv?'1':'0')}catch(e){}
   const yt=$('#au-d').checked?$('#au-yt').value.trim():'';

@@ -46,8 +46,10 @@ def _half_stroke(m):
     return float(np.percentile(v, 95)) if v.size else 0.0, dt
 
 
-def synth(src, face, M, seed=1, max_cands=700):
-    """Lay the original's surface over the Hebrew letters M (float 0..1). Returns RGB float32 or None."""
+def synth(src, face, M, seed=1, max_cands=700, guide_s=None, guide_t=None):
+    """Lay the original's surface over the Hebrew letters M (float 0..1). Returns RGB float32 or None.
+    guide_s / guide_t (0..1, source and target size): the place to match instead of the distance from the
+    edge - e.g. the depth into a 3D side (near the face .. far end), so its colours land by depth."""
     hs_s, _ = _half_stroke(face)
     hs_t, dt_t = _half_stroke(M > 0.5)
     if hs_s < 3 or hs_t < 2:
@@ -62,6 +64,9 @@ def synth(src, face, M, seed=1, max_cands=700):
     hs = max(2.0, hs_t)
     gs = np.clip(dt_s / hs, 0, 1.2).astype(np.float32)    # the place in the letter: 0 edge .. 1 middle
     gt = np.clip(dt_t / hs, 0, 1.2).astype(np.float32)
+    if guide_s is not None and guide_t is not None:
+        gs = np.clip(cv2.resize(guide_s.astype(np.float32), (S.shape[1], S.shape[0]), interpolation=cv2.INTER_LINEAR), 0, 1) * 1.2
+        gt = np.clip(guide_t.astype(np.float32), 0, 1) * 1.2
     p = int(np.clip(round(hs * 0.9), 8, 28)); st = max(4, p // 2)
     # candidate patches: (nearly) all face, spread over the original's letters
     cov = cv2.boxFilter(F.astype(np.float32), -1, (p, p), normalize=True, anchor=(0, 0))
