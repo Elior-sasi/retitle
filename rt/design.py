@@ -30,6 +30,9 @@ Spec (JSON; sizes are relative to the letter height "em" unless marked px):
 {
  "font": "<exact name from the candidate sheet>", "weight": <number or null>, "wdth": <number or null>,
  "lines": [{"text": "<Hebrew>", "scale": 1.0}],        # top to bottom; you may split or join lines for a better layout
+   # a line may carry its own look - any of fill, outlines, extrude, bevel, shadow, glow, highlight, edges, marks,
+   # source_texture, light_match, lights - over the card's (e.g. a snowy first line and a lava second line:
+   # {"text": "...", "fill": {...lava...}, "extrude": {...}}); the first line is drawn in front of the others
  "line_gap": 0.15, "align": "center"|"right"|"left",
  "stretch_x": 1.0,                                       # horizontal scale of the letters
  "letters": {"spacing": 0.02, "rot": 0, "scale": 0, "dy": 0, "seed": 1},   # random per-letter tilt (deg), size and baseline jitter for hand-made looks; 0 = straight
@@ -303,9 +306,11 @@ def letter_mask(spec, em=200):
     al = spec.get("align", "center")
     y = pad
     boxes = []
+    only = spec.get("_only_line")
     for i, (a, bx) in enumerate(row_imgs):
         x = pad + (W - a.shape[1]) if al == "right" else pad if al == "left" else pad + (W - a.shape[1]) // 2
-        M[y:y + a.shape[0], x:x + a.shape[1]] = np.maximum(M[y:y + a.shape[0], x:x + a.shape[1]], a)
+        if only is None or i == only:                  # one line of a per-line design: same place, alone
+            M[y:y + a.shape[0], x:x + a.shape[1]] = np.maximum(M[y:y + a.shape[0], x:x + a.shape[1]], a)
         boxes.append([(b[0] + x, b[1] + y, b[2] + x, b[3] + y) for b in bx])
         y += a.shape[0] + int(gap)
     return M, boxes, pad
@@ -321,8 +326,40 @@ def _shift(a, dx, dy):
     return out
 
 
+# looks a line may set for itself (the layout - text, scale, font, letters - stays shared)
+LINE_STYLE = ("fill", "outlines", "extrude", "bevel", "shadow", "glow", "highlight", "edges", "marks",
+              "source_texture", "light_match", "lights")
+
+
 def render_spec(spec, source=None, em=200):
-    """spec -> RGBA PIL image (tight). source: {"src": BGR crop} for transplants."""
+    """spec -> RGBA PIL image (tight). source: {"src": BGR crop} for transplants.
+    A line that carries its own look (any LINE_STYLE key, e.g. a lava second line under a snowy first) is
+    drawn alone in its place with the card's look plus its own, and the lines are stacked with the first on
+    top (its side and shadow fall over the lines below, as in a film logo)."""
+    lines = spec.get("lines") or []
+    if spec.get("_only_line") is None and any(any(k in ln for k in LINE_STYLE) for ln in lines):
+        out, ink = None, None
+        for i in reversed(range(len(lines))):
+            sp = dict(spec)
+            sp.update({k: v for k, v in lines[i].items() if k in LINE_STYLE})
+            sp["_only_line"] = i; sp["_nocrop"] = True
+            if i != 0:
+                sp["transplants"] = [tr for tr in spec.get("transplants") or [] if int(tr.get("line", 0)) == i]
+            else:
+                sp["transplants"] = [tr for tr in spec.get("transplants") or [] if int(tr.get("line", 0)) in (0,) or "line" not in tr]
+            im = render_spec(sp, source, em)
+            k = [int(v) for v in (im.info.get("ink") or "").split(",") if v.strip()]
+            if len(k) == 4 and k[2] > k[0]:
+                ink = k if ink is None else [min(ink[0], k[0]), min(ink[1], k[1]), max(ink[2], k[2]), max(ink[3], k[3])]
+            out = im if out is None else Image.alpha_composite(out, im)
+        bb = out.getbbox()
+        if bb:
+            out = out.crop(bb)
+            if ink:
+                ink = [ink[0] - bb[0], ink[1] - bb[1], ink[2] - bb[0], ink[3] - bb[1]]
+        if ink:
+            out.info["ink"] = ",".join(str(v) for v in ink)
+        return out
     M, boxes, pad = letter_mask(spec, em)
     h, w = M.shape
     trs = [dict(tr) for tr in spec.get("transplants") or []]
@@ -496,6 +533,11 @@ def render_spec(spec, source=None, em=200):
         ys0, xs0 = np.where(M > 0.3)
         if ds != 1.0 and len(xs0):
             bx0, by0, bx1, by1 = xs0.min(), ys0.min(), xs0.max(), ys0.max()
+            if spec.get("_only_line") is not None:      # one line of several: the vanishing point is the block's
+                allb = [b for row in boxes for b in row]
+                if allb:
+                    bx0, by0 = min(b[0] for b in allb), min(b[1] for b in allb)
+                    bx1, by1 = max(b[2] for b in allb), max(b[3] for b in allb)
             vx = bx0 + float((ex.get("vanish") or [0.5, 3.0])[0]) * (bx1 - bx0)
             vy = by0 + float((ex.get("vanish") or [0.5, 3.0])[1]) * (by1 - by0)
         TM = np.full(M.shape, 2.0, np.float32)
@@ -595,7 +637,7 @@ def render_spec(spec, source=None, em=200):
             except Exception:
                 pass
     bb = img.getbbox()
-    if bb:
+    if bb and not spec.get("_nocrop"):
         img = img.crop(bb)
         ink = [ink[0] - bb[0], ink[1] - bb[1], ink[2] - bb[0], ink[3] - bb[1]]
     img.info["ink"] = ",".join(str(v) for v in ink)

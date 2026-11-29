@@ -252,6 +252,26 @@ def cotrack_test(p, t, a):
     print("cotrack: ok")
     blender_test()
     texfill_test()
+    line_look_test()
+
+
+def line_look_test():
+    """a line with its own look: the first line keeps the card's fill, the second gets its own."""
+    import numpy as np
+    from rt import design
+    sp = {"font": "Rubik", "weight": 900, "align": "center", "line_gap": 0.3,
+          "lines": [{"text": "עידן", "scale": 1.0}, {"text": "רתיחה", "scale": 1.0, "fill": {"type": "solid", "colors": ["#ff6a00"]}}],
+          "fill": {"type": "solid", "colors": ["#2050ff"]}, "outlines": [], "extrude": None, "shadow": None, "glow": None}
+    im = np.array(design.render_spec(sp))
+    a = im[..., 3] > 200
+    ys = np.where(a.any(1))[0]
+    mid = (ys.min() + ys.max()) // 2
+    top, bot = im[:mid][a[:mid]][:, :3].mean(0), im[mid:][a[mid:]][:, :3].mean(0)
+    assert top[2] > top[0] + 80, ("first line should be blue", top)
+    assert bot[0] > bot[2] + 80, ("second line should be orange", bot)
+    ink = design.render_spec(sp).info.get("ink")
+    assert ink and len(ink.split(",")) == 4, ink
+    print("line look ok")
 
 
 def texfill_test():
