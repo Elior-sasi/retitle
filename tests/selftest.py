@@ -269,6 +269,13 @@ def line_look_test():
     top, bot = im[:mid][a[:mid]][:, :3].mean(0), im[mid:][a[mid:]][:, :3].mean(0)
     assert top[2] > top[0] + 80, ("first line should be blue", top)
     assert bot[0] > bot[2] + 80, ("second line should be orange", bot)
+    # one word in its own look: the first word read (rightmost) orange, the second blue
+    sw = dict(sp); sw["lines"] = [{"text": "אש קרח", "scale": 1.0, "words": [{"word": 0, "fill": {"type": "solid", "colors": ["#ff6a00"]}}]}]
+    w = np.array(design.render_spec(sw)); aw = w[..., 3] > 200
+    xs = np.where(aw.any(0))[0]; xm = (xs.min() + xs.max()) // 2
+    right, left = w[:, xm:][aw[:, xm:]][:, :3].mean(0), w[:, :xm][aw[:, :xm]][:, :3].mean(0)
+    assert right[0] > right[2] + 80, ("first word should be orange", right)
+    assert left[2] > left[0] + 80, ("second word should be blue", left)
     ink = design.render_spec(sp).info.get("ink")
     assert ink and len(ink.split(",")) == 4, ink
     print("line look ok")

@@ -32,7 +32,9 @@ Spec (JSON; sizes are relative to the letter height "em" unless marked px):
  "lines": [{"text": "<Hebrew>", "scale": 1.0}],        # top to bottom; you may split or join lines for a better layout
    # a line may carry its own look - any of fill, outlines, extrude, bevel, shadow, glow, highlight, edges, marks,
    # source_texture, light_match, lights - over the card's (e.g. a snowy first line and a lava second line:
-   # {"text": "...", "fill": {...lava...}, "extrude": {...}}); the first line is drawn in front of the others
+   # {"text": "...", "fill": {...lava...}, "extrude": {...}}); the first line is drawn in front of the others.
+   # One word can have its own look too: "words": [{"word": 2, "fill": {...fire...}}] - word = its place in the
+   # line in reading order, 0 = the first word read (like HOT in fire among snowy words)
  "line_gap": 0.15, "align": "center"|"right"|"left",
  "stretch_x": 1.0,                                       # horizontal scale of the letters
  "letters": {"spacing": 0.02, "rot": 0, "scale": 0, "dy": 0, "seed": 1},   # random per-letter tilt (deg), size and baseline jitter for hand-made looks; 0 = straight
@@ -108,6 +110,32 @@ def _frame(proj, kind, t):
     return img, (0, 0)
 
 
+def _quick_fill(img, mask):
+    """Preview erase: fill the hole from its surroundings, coarse to fine (weighted blurs), so a sky or a
+    gradient comes back smooth instead of Telea's streaks; Telea only for thin holes."""
+    m = (mask > 0).astype(np.float32)
+    if m.sum() == 0:
+        return img.copy()
+    k = (1 - m)[..., None]
+    f = img.astype(np.float32) * k
+    out = img.astype(np.float32).copy()
+    filled = np.zeros(m.shape, bool)
+    r = 3
+    while not filled[m > 0].all() and r < max(img.shape[:2]):
+        num = cv2.GaussianBlur(f, (0, 0), r)
+        den = cv2.GaussianBlur(k[..., 0], (0, 0), r)
+        ok = (den > 0.02) & (m > 0) & ~filled
+        out[ok] = num[ok] / den[ok][:, None]
+        filled |= ok
+        r *= 1.6
+    # a light grain from around the hole, so the fill is not plastic
+    n = img.astype(np.float32) - cv2.GaussianBlur(img.astype(np.float32), (0, 0), 2)
+    sd = float(n[m == 0].std()) if (m == 0).any() else 0.0
+    if sd > 0:
+        out += (np.random.default_rng(1).normal(0, min(sd, 6), out.shape) * m[..., None]).astype(np.float32)
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
 def crops(proj, lines, margin=0.35):
     """Source crop of the card, a clean background crop (clean pass, else a quick inpaint), and the
     letter mask (source minus background)."""
@@ -130,7 +158,17 @@ def crops(proj, lines, margin=0.35):
         for t in lines:
             bx = t["ref_box"]
             mk[max(0, bx[1] - oy - y0 - 4):bx[3] - oy - y0 + 4, max(0, bx[0] - ox - x0 - 4):bx[2] - ox - x0 + 4] = 255
-        c = cv2.inpaint(s, mk, 9, cv2.INPAINT_TELEA)
+        try:                                            # SAM 2's letters take the 3D side and glow too, not only the box
+            from .aimodels import sam_mask
+            sm = sam_mask(proj, t0["group"], int(t0["ref"]))
+            if sm is not None and sm.shape == src.shape[:2]:
+                r = max(4, int(0.06 * h))                # SAM's edge is rough on 3D sides: a margin for the preview
+                sm = cv2.dilate((sm[y0:y1, x0:x1] > 127).astype(np.uint8) * 255,
+                                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
+                mk = np.maximum(mk, sm)
+        except Exception:
+            pass
+        c = _quick_fill(s, mk)
     diff = cv2.GaussianBlur(np.abs(s.astype(np.int16) - c.astype(np.int16)).max(2).astype(np.uint8), (3, 3), 0)
     letters = (diff > 40).astype(np.uint8)
     inner = [box[0] - ox - x0, box[1] - oy - y0, box[2] - ox - x0, box[3] - oy - y0]
@@ -226,6 +264,31 @@ def _glyph(ch, font, size_px):
     return im, bb
 
 
+def _word_labels(a, nw):
+    """Which word each pixel of a drawn line belongs to, in reading order (0 = the first word read: the
+    rightmost in a Hebrew line). The nw-1 widest empty column runs are the spaces."""
+    lab = np.full(a.shape, -1, np.int16)
+    col = (a > 0.05).any(0)
+    runs, x = [], 0
+    while x < len(col):
+        if not col[x]:
+            x1 = x
+            while x1 < len(col) and not col[x1]:
+                x1 += 1
+            if x > 0 and x1 < len(col):
+                runs.append((x1 - x, x, x1))
+            x = x1
+        else:
+            x += 1
+    cuts = sorted(c for _, c, _ in sorted(runs, reverse=True)[:max(0, nw - 1)])
+    edges = [0] + cuts + [a.shape[1]]
+    n = len(edges) - 1
+    for k in range(n):                                 # right to left = reading order
+        sl = lab[:, edges[k]:edges[k + 1]]
+        sl[a[:, edges[k]:edges[k + 1]] > 0.02] = n - 1 - k
+    return lab
+
+
 def letter_mask(spec, em=200):
     """Alpha mask of all lines (float 0..1) at letter height `em`, plus each letter's box."""
     from . import render
@@ -245,10 +308,14 @@ def letter_mask(spec, em=200):
             if sx != 1:
                 g = g.resize((max(1, int(g.width * sx)), g.height), Image.LANCZOS)
             pieces.append((g, 0, [(0, g.width)]))        # whole line, one box
+            rows.append((pieces, size, len(text.split())))
+            continue
         else:
             # letters right to left as read; each drawn alone, then placed right to left
+            wi = 0
             for ch in text:
                 if ch == " ":
+                    wi += 1 if pieces and pieces[-1][0] is not None else 0
                     pieces.append((None, int(size * 0.28 * sx), None)); continue
                 g, _ = _glyph(ch, font, size)
                 s2 = 1 + rng.uniform(-1, 1) * float(lt.get("scale", 0) or 0)
@@ -257,14 +324,15 @@ def letter_mask(spec, em=200):
                 if rot:
                     g = g.rotate(rot, resample=Image.BICUBIC, expand=True)
                 dy = int(rng.uniform(-1, 1) * float(lt.get("dy", 0) or 0) * em)
-                pieces.append((g, dy, None))
-        rows.append((pieces, size))
+                pieces.append((g, dy, wi))
+        rows.append((pieces, size, len(text.split())))
     gap = float(spec.get("line_gap", 0.15) or 0) * em
     sp = float(lt.get("spacing", 0.02) or 0) * em
     # measure rows
     row_imgs = []
-    for pieces, size in rows:
-        if len(pieces) == 1 and pieces[0][2] is not None:
+    labs = []                                          # per row: which word (reading order) each column/pixel is
+    for pieces, size, nw in rows:
+        if len(pieces) == 1 and isinstance(pieces[0][2], list):
             g = pieces[0][0]
             a = np.array(g).astype(np.float32) / 255
             ys, xs = np.where(a > 0.3)
@@ -272,15 +340,17 @@ def letter_mask(spec, em=200):
                 continue
             a = a[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
             row_imgs.append((a, [(0, 0, a.shape[1], a.shape[0])]))
+            labs.append(_word_labels(a, nw))
             continue
         hs = [g.height + abs(dy) for g, dy, _ in pieces if g is not None]
         H = max(hs) if hs else 1
         W = sum((g.width if g is not None else dy) for g, dy, _ in pieces) + sp * max(0, len(pieces) - 1)
         canvas = np.zeros((int(H + em * 0.4), int(W) + 2), np.float32)
+        lab = np.full(canvas.shape, -1, np.int16)
         x = canvas.shape[1]
         boxes = []
         base = canvas.shape[0] - int(em * 0.2)
-        for g, dy, _ in pieces:
+        for g, dy, wi in pieces:
             if g is None:
                 x -= dy; continue
             a = np.array(g).astype(np.float32) / 255
@@ -289,6 +359,8 @@ def letter_mask(spec, em=200):
             y = max(0, min(canvas.shape[0] - a.shape[0], y)); xx = max(0, x)
             region = canvas[y:y + a.shape[0], xx:xx + a.shape[1]]
             region[:] = np.maximum(region, a[:region.shape[0], :region.shape[1]])
+            lr = lab[y:y + a.shape[0], xx:xx + a.shape[1]]
+            lr[a[:lr.shape[0], :lr.shape[1]] > 0.02] = wi
             boxes.append((xx, y, xx + a.shape[1], y + a.shape[0]))
             x -= int(sp)
         ys, xs = np.where(canvas > 0.3)
@@ -296,6 +368,7 @@ def letter_mask(spec, em=200):
             continue
         x0, y0 = xs.min(), ys.min()
         canvas = canvas[y0:ys.max() + 1, x0:xs.max() + 1]
+        labs.append(lab[y0:ys.max() + 1, x0:xs.max() + 1])
         row_imgs.append((canvas, [(b[0] - x0, b[1] - y0, b[2] - x0, b[3] - y0) for b in boxes]))
     if not row_imgs:
         return np.zeros((10, 10), np.float32), [], 0
@@ -310,6 +383,11 @@ def letter_mask(spec, em=200):
     for i, (a, bx) in enumerate(row_imgs):
         x = pad + (W - a.shape[1]) if al == "right" else pad if al == "left" else pad + (W - a.shape[1]) // 2
         if only is None or i == only:                  # one line of a per-line design: same place, alone
+            if only is not None and (spec.get("_only_word") is not None or spec.get("_skip_words")):
+                lb = labs[i]
+                keep = (lb == int(spec["_only_word"])) if spec.get("_only_word") is not None \
+                    else ~np.isin(lb, list(spec["_skip_words"]))
+                a = a * keep
             M[y:y + a.shape[0], x:x + a.shape[1]] = np.maximum(M[y:y + a.shape[0], x:x + a.shape[1]], a)
         boxes.append([(b[0] + x, b[1] + y, b[2] + x, b[3] + y) for b in bx])
         y += a.shape[0] + int(gap)
@@ -337,8 +415,9 @@ def render_spec(spec, source=None, em=200):
     drawn alone in its place with the card's look plus its own, and the lines are stacked with the first on
     top (its side and shadow fall over the lines below, as in a film logo)."""
     lines = spec.get("lines") or []
-    if spec.get("_only_line") is None and any(any(k in ln for k in LINE_STYLE) for ln in lines):
+    if spec.get("_only_line") is None and any(any(k in ln for k in LINE_STYLE + ("words",)) for ln in lines):
         out, ink = None, None
+        passes = []
         for i in reversed(range(len(lines))):
             sp = dict(spec)
             sp.update({k: v for k, v in lines[i].items() if k in LINE_STYLE})
@@ -347,6 +426,17 @@ def render_spec(spec, source=None, em=200):
                 sp["transplants"] = [tr for tr in spec.get("transplants") or [] if int(tr.get("line", 0)) == i]
             else:
                 sp["transplants"] = [tr for tr in spec.get("transplants") or [] if int(tr.get("line", 0)) in (0,) or "line" not in tr]
+            words = [w for w in lines[i].get("words") or [] if isinstance(w, dict) and w.get("word") is not None]
+            if words:
+                rest = dict(sp); rest["_skip_words"] = [int(w["word"]) for w in words]
+                passes.append(rest)
+                for w in words:
+                    sw = dict(sp); sw.update({k: v for k, v in w.items() if k in LINE_STYLE})
+                    sw["_only_word"] = int(w["word"]); sw["transplants"] = []
+                    passes.append(sw)
+            else:
+                passes.append(sp)
+        for sp in passes:
             im = render_spec(sp, source, em)
             k = [int(v) for v in (im.info.get("ink") or "").split(",") if v.strip()]
             if len(k) == 4 and k[2] > k[0]:
